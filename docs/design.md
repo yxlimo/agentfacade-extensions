@@ -243,6 +243,19 @@ dsh 的两处宿主约束值得记下：它的 provider profile 只有**静态**
 
 - `ctx.model` 是「当前模型」而非「本次请求的模型」。中途换模型由 `setModel` 完成，之后的下一次请求读到的已是新模型，所以按它判定是对的；但 `ctx.model` 为 `undefined` 时（例如启动早期）按 fail closed 不发头。
 - opencode 原生支持按 provider 收窄注册（`session.hook(..., { providerID })`），本插件**不用**它：判定藏进运行时会让三宿主行为不一致，测试也只能验到「我们传了参数」，验不到「别家 provider 不写头」。
+### 不经 agent loop 的直连请求（hermes direct transport）与子进程
+
+pi 的 `before_provider_headers` 只挂在 agent loop 的 `transformHeaders` 上（`sdk.js` 的 `buildRequestOptions`），不经 loop 的请求不触发。hermes 后台 auto-review 的 direct transport 自己拼 `SimpleStreamOptions.headers` 调 `modelRegistry.streamSimple`，插件管不到，网关因此拿不到会话头。
+
+契约入口在 `hosts/pi/session-headers.ts` 的 `directReviewHeaders(ctx, model, headers)`：调用方交请求现场的 `ctx`（含 `sessionManager`）与本次模型，函数返回补好三格头的新对象（不原地改传入 headers）；gate、归一化与是否省略每一格的规则和钩子完全同一套（共用 `core` 的 `buildSessionHeaders`），只是不走钩子。hermes 侧需要改三行：`buildDirectReviewCompletionOptions` 里把 `directRequestHeaders(...)` 换成调用本入口（或等价的 events 请求契约，见下）；本文只定契约、给出改法，不擅改别人的包。
+
+同理，hermes 兜底子进程用 `--no-extensions` 起 pi 并靠 `-e` 显式带入扩展文件，`agentfacade` provider 没注册就直接 `Model not found`（`models.json` 无静态条目）。本插件提供 provider-only 入口 `hosts/pi/provider-only.ts`（不登记进包清单的 `pi.extensions`，只作 `-e` 显式文件入口，避免主会话双注册）：只做 `registerProviderOnly`（拉一次清单、注册 provider、`refreshModels` 交回上次清单），不挂会话头钩子、不注册 `/agentfacade` 命令、不起轮询——子进程靠 `--tools/--exclude-tools` 收口工具面，多挂能力等于把写面带回来。hermes 配置 `~/.pi/agent/hermes-memory-config.json` 加一行即可（现有 `childExtensionPaths` 机制本就为此存在，本版无需 hermes 改代码）：
+
+```json
+{ "childExtensionPaths": ["~/.pi/agent/npm/node_modules/pi-agentfacade/provider-only.ts"] }
+```
+
+网关不可达时 provider-only 与全量工厂同一语义：不注册、不抛，`models.json` 旧条目继续生效。
 
 ## 测试契约
 

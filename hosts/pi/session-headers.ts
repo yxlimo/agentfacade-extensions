@@ -160,6 +160,50 @@ function parentSessionPath(ctx: HookContextLike): string | null {
  *
  * providerName 从 index.ts 传进来：只有发往这个 provider 的请求才带会话头（core 的唯一出口做这个判定）。
  */
+/**
+ * direct transport 入口（不经 pi agent loop 的请求）：hermes 这类扩展自己
+ * 拼 SimpleStreamOptions.headers 调 modelRegistry.streamSimple 时，
+ * before_provider_headers 只挂在 agent loop 的 transformHeaders 上
+ * （pi sdk.js buildRequestOptions），这条路不触发；本入口是双方约定的契约：
+ * 调用方交 ctx + model + 既有 headers，返回补好头的**新对象**（不原地改）。
+ * gate 与三格取值规则和钩子同一套：只有发往本 provider 时才补头，
+ * 解析不到的格子省略，路由头 x-session-id / x-session-affinity 不碰。
+ * 任何读取/解析失败都吞掉、原样返回既有 headers —— 会话头是附加信息，
+ * 不能弄坏直连请求。名字无法取到 before_agent_start 记下的权威值，
+ * 故只用 sessionName 回退（与钩子第二级一致）。
+ */
+export function directReviewHeaders(
+	ctx: HookContextLike,
+	model: { provider?: unknown },
+	headers: Record<string, string>,
+	options: SessionHeaderHookOptions & { agents?: ReadonlyMap<string, string> } = { providerName: "agentfacade" },
+): Record<string, string> {
+	try {
+		const resolver = options.resolver ?? createParentSessionIdResolver();
+		const manager = ctx.sessionManager;
+		if (manager === undefined) return headers;
+		const parent = parentSessionPath(ctx);
+		const extra = buildSessionHeaders(
+			{
+				sessionId: manager.getSessionId?.(),
+				parentSessionId: parent === null ? undefined : resolver.resolve(parent, manager.getCwd?.()),
+				sessionName: options.agents?.get(sessionKey(ctx)) ?? sessionAgentName(manager.getSessionName?.()),
+			},
+			{ id: model.provider, name: options.providerName },
+		);
+		if (Object.keys(extra).length === 0) return headers;
+		return { ...headers, ...extra };
+	} catch {
+		return headers;
+	}
+}
+
+/**
+ * 挂两个钩子。before_agent_start 先记住权威名字，before_provider_headers 才补头；
+ * 任何读取/解析失败都吞掉 —— 会话头是附加信息，不能弄坏模型请求。
+ *
+ * providerName 从 index.ts 传进来：只有发往这个 provider 的请求才带会话头（core 的唯一出口做这个判定）。
+ */
 export function registerSessionHeaderHooks(pi: SessionHookApi, options: SessionHeaderHookOptions): void {
 	const resolver = options.resolver ?? createParentSessionIdResolver();
 	const providerName = options.providerName;

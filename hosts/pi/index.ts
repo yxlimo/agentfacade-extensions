@@ -164,48 +164,72 @@ export function describe(state: PluginState): string[] {
   return lines;
 }
 
+/**
+ * 只注册 provider 的最小面：拉一次清单、注册、把失败说清楚。
+ * 子进程（hermes --no-extensions 后靠 -e 带入 provider-only 入口）只用这一面：
+ * 不挂会话头钩子、不注册命令、不起轮询 —— 子进程的工具面靠调用方的
+ * --tools/--exclude-tools 收口，多挂任何能力都会把写面带回来。
+ * 网关不可达时与全량工厂同一语义：不注册、不抛，models.json 旧条目继续生效。
+ */
+export async function registerProviderOnly(
+	pi: PiExtensionApi,
+	options: PluginOptions = {},
+): Promise<{ state: PluginState; registered: boolean }> {
+	const warn = options.warn ?? ((message: string) => console.warn(`${PREFIX} ${message}`));
+	const state: PluginState = {
+		gateway: "",
+		from: "",
+		models: [],
+		lastRefresh: null,
+		lastError: null,
+		registered: false,
+		apiKey: "",
+	};
+	const refreshModels = async (context: RefreshContext): Promise<PiModelEntry[]> => {
+		const result = await refresh(state, options, context?.signal);
+		if (!result.ok && !result.cancelled) {
+			warn(`refresh failed (${result.error}) — keeping the last known ${state.models.length} model(s)`);
+		}
+		return state.models;
+	};
+	const register = (): void => {
+		pi.registerProvider(PROVIDER_NAME, configFor(state, refreshModels));
+		state.registered = true;
+	};
+	const start = await refresh(state, options);
+	if (start.ok) {
+		register();
+	} else if (!start.cancelled) {
+		const hint = state.from === "default" ? ` ${NO_GATEWAY_HINT}` : "";
+		warn(
+			`${start.error} — not registering provider "${PROVIDER_NAME}"; any models.json entry keeps working.${hint}`,
+		);
+	} else {
+		warn(`the first fetch was cancelled before it answered — not registering provider "${PROVIDER_NAME}"`);
+	}
+	return { state, registered: state.registered };
+}
+
 /** async 工厂：pi 会等它返回再继续启动，所以这里拉到的模型对启动时的模型选择都有效 */
 export default async function facadeModels(pi: PiExtensionApi, options: PluginOptions = {}): Promise<void> {
-  const warn = options.warn ?? ((message: string) => console.warn(`${PREFIX} ${message}`));
-  // 会话头与网关是否可达无关：即使这一轮没注册 provider，钩子也要在
-  registerSessionHeaderHooks(pi, { providerName: PROVIDER_NAME });
-  const state: PluginState = {
-    gateway: "",
-    from: "",
-    models: [],
-    lastRefresh: null,
-    lastError: null,
-    registered: false,
-    apiKey: "",
-  };
+	const warn = options.warn ?? ((message: string) => console.warn(`${PREFIX} ${message}`));
+	// 会话头与网关是否可达无关：即使这一轮没注册 provider，钩子也要在
+	registerSessionHeaderHooks(pi, { providerName: PROVIDER_NAME });
+	const { state } = await registerProviderOnly(pi, options);
 
-  // pi 用返回值整体替换现有模型：失败时交回上一次成功的清单，取消则完全安静
-  const refreshModels = async (context: RefreshContext): Promise<PiModelEntry[]> => {
-    const result = await refresh(state, options, context?.signal);
-    if (!result.ok && !result.cancelled) {
-      warn(`refresh failed (${result.error}) — keeping the last known ${state.models.length} model(s)`);
-    }
-    return state.models;
-  };
-
-  /** 唯一注册点：重复挂 provider 只是换一份等价的配置 */
-  const register = (): void => {
-    pi.registerProvider(PROVIDER_NAME, configFor(state, refreshModels));
-    state.registered = true;
-  };
-  const start = await refresh(state, options);
-  if (start.ok) {
-    register();
-  } else if (!start.cancelled) {
-    // 不注册：models.json 里那条旧清单（如果有）继续生效，pi 照常能用。
-    // 踩的是默认地址时多说一句怎么指别处，否则用户只看到一句 ECONNREFUSED。
-    const hint = state.from === "default" ? ` ${NO_GATEWAY_HINT}` : "";
-    warn(
-      `${start.error} — not registering provider "${PROVIDER_NAME}"; any models.json entry keeps working.${hint}`,
-    );
-  } else {
-    warn(`the first fetch was cancelled before it answered — not registering provider "${PROVIDER_NAME}"`);
-  }
+	// pi 用返回值整体替换现有模型：失败时交回上一次成功的清单，取消则完全安静
+	const refreshModels = async (context: RefreshContext): Promise<PiModelEntry[]> => {
+		const result = await refresh(state, options, context?.signal);
+		if (!result.ok && !result.cancelled) {
+			warn(`refresh failed (${result.error}) — keeping the last known ${state.models.length} model(s)`);
+		}
+		return state.models;
+	};
+	/** 唯一注册点：重复挂 provider 只是换一份等价的配置 */
+	const register = (): void => {
+		pi.registerProvider(PROVIDER_NAME, configFor(state, refreshModels));
+		state.registered = true;
+	};
 
   // 5 分钟一轮（PI_FACADE_REFRESH_MS / FACADE_REFRESH_MS / config.json 的 refreshMs 可改）：
   // 间隔、变化判定、「变了才重新注册」都在 core；这里只交「怎么拉一次」和「怎么生效」。

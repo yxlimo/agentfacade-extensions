@@ -21,6 +21,7 @@ import os from "node:os";
 import path from "node:path";
 
 import facadeModels, { describe, refresh, type PiExtensionApi, type PluginOptions, type RefreshModels } from "../index.ts";
+import facadeProviderOnly from "../provider-only.ts";
 import {
   effectiveEfforts,
   levelMap,
@@ -40,6 +41,7 @@ import {
 	type AgentStartEvent,
 	type HookContextLike,
 	type ProviderHeaderEvent,
+	directReviewHeaders,
 } from "../session-headers.ts";
 import { startFakeUpstream, type CapturedRequest } from "./fake-upstream.ts";
 
@@ -1735,6 +1737,131 @@ function sendHeaders(ctx: HookContextLike, initial: Record<string, string>): Rec
 		}),
 		JSON.stringify(headers),
 	);
+}
+// ── hermes 两条旁路：direct 请求头与子进程 provider-only 入口 ─────────────
+//
+// direct：COMPLETE via modelRegistry.streamSimple，不经 agent loop 的
+// transformHeaders，所以 before_provider_headers 不触发；契约入口必须在
+// entry 上处理 headers 才落到真实请求。任何「别家 provider 也带头」或
+// 「已有头被覆盖」的回归都要在这里变红，断言的是最终 options.headers 逐字。
+console.log("");
+console.log("hermes direct 旁路（不经 agent loop 的会话头）");
+
+{
+	const ctx = headerCtx(UUID_PARENT, { sessionId: " hermes-direct ", sessionName: "coder-hermes" });
+	const initial = { Authorization: "Bearer keep" };
+	const headers = directReviewHeaders(ctx, { provider: "agentfacade" }, initial);
+	check(
+		"direct 入口给 agentfacade 请求补三格头且保留原 Authorization",
+		same(headers, {
+			Authorization: "Bearer keep",
+			"agentfacade-session-id": "hermes-direct",
+			"agentfacade-parent-session-id": "parent-first-line",
+			"agentfacade-session-name": "coder-hermes",
+		}),
+		JSON.stringify(headers),
+	);
+	check("direct 入口不原地改传入 headers", same(initial, { Authorization: "Bearer keep" }), JSON.stringify(initial));
+}
+{
+	const ctx = headerCtx(UUID_PARENT, { sessionId: "hermes-other", sessionName: "coder", provider: "anthropic" });
+	const headers = directReviewHeaders(ctx, { provider: "anthropic" }, { Authorization: "Bearer keep" });
+	check(
+		"direct 入口对别家 provider 一个头都不加",
+		same(headers, { Authorization: "Bearer keep" }) && !Object.keys(headers).some((k) => k.startsWith("agentfacade-")),
+		JSON.stringify(headers),
+	);
+}
+{
+	const ctx = headerCtx(UUID_PARENT, { sessionId: "hermes-direct-2", sessionName: "coder", provider: null });
+	const headers = directReviewHeaders(ctx, { provider: null }, {});
+	check(
+		"direct 入口 provider 未知 → fail closed（不把未知当本线路）",
+		same(headers, {}) && !Object.keys(headers).some((k) => k.startsWith("agentfacade-")),
+		JSON.stringify(headers),
+	);
+}
+{
+	const ctx = headerCtx(null, { sessionId: "hermes-root", sessionName: "coder-root" });
+	const headers = directReviewHeaders(ctx, { provider: "agentfacade" }, { "x-opencode-session": "keep-me" });
+	check(
+		"direct 入口根会话只补自己的 id 与名字，保留既有 x-opencode-session 不覆盖",
+		same(headers, {
+			"x-opencode-session": "keep-me",
+			"agentfacade-session-id": "hermes-root",
+			"agentfacade-session-name": "coder-root",
+		}),
+		JSON.stringify(headers),
+	);
+}
+{
+	// hermes 形状：ctx 只有 modelRegistry/sessionManager/model；sessionId
+	// 从 sessionManager.getSessionId() 读，入口必须容忍没有 getHeader 等方法
+	const ctx: HookContextLike = {
+		model: { provider: "agentfacade" },
+		sessionManager: { getSessionId: () => "hermes-minimal" },
+	};
+	const headers = directReviewHeaders(ctx, { provider: "agentfacade" }, {});
+	check(
+		"direct 入口容忍只有 getSessionId 的 sessionManager（hermes 最小形状）",
+		same(headers, { "agentfacade-session-id": "hermes-minimal" }),
+		JSON.stringify(headers),
+	);
+}
+
+// 子进程：--no-extensions 后只有被 -e 显式带上的入口在。用 provider-only
+// 入口时必须只注册 provider（模型可达、可 refresh），不挂会话头钩子、
+// 不注册 /agentfacade 命令、不起轮询——子进程靠 --tools/--exclude-tools
+// 收口，带全量工厂会把写工具面带回来。
+console.log("");
+console.log("hermes 子进程旁路（provider-only 入口）");
+
+{
+	let pollStarts = 0;
+	const countingTimers: PollerTimers = {
+		set: () => {
+			pollStarts++;
+			return { unref: () => {} };
+		},
+		clear: () => {},
+	};
+	const { pi, warnings, options } = runFactory(
+		{ PI_FACADE_GATEWAY: gateway.url },
+		tempHome(),
+		{ timers: countingTimers },
+	);
+	await facadeProviderOnly(pi, options);
+	check("provider-only 在可达时注册 agentfacade 且模型数对", pi.provider?.name === "agentfacade" && pi.provider?.config.models.length === LISTED.data.length, JSON.stringify({ name: pi.provider?.name, n: pi.provider?.config.models.length }));
+	check("provider-only 不挂会话头钩子", typeof hookPi.hooks.beforeProviderHeaders === "function" && pi.hooks.beforeProviderHeaders === undefined && pi.hooks.beforeAgentStart === undefined, JSON.stringify(Object.keys(pi.hooks)));
+	check("provider-only 不注册 /agentfacade 命令", pi.commands.length === 0, JSON.stringify(pi.commands.map((c) => c.name)));
+	check("provider-only 不启轮询定时器", pollStarts === 0, String(pollStarts));
+	void warnings;
+}
+{
+	const { pi, options } = runFactory({ PI_FACADE_GATEWAY: gateway.url }, tempHome());
+	await facadeProviderOnly(pi, options);
+	const refreshed = await pi.provider?.config.refreshModels?.({ signal: undefined });
+	check(
+		"provider-only 的 refreshModels 交回非空清单（子进程模型解析要的形状）",
+		Array.isArray(refreshed) && refreshed.length === LISTED.data.length,
+		JSON.stringify(refreshed?.length),
+	);
+}
+{
+	const bad = await startFakeUpstream(() => undefined);
+	const { pi, warnings, options } = runFactory({ PI_FACADE_GATEWAY: bad.url }, tempHome());
+	await facadeProviderOnly(pi, options);
+	check(
+		"provider-only 网关不可达时不注册（不抛、与全量工厂同语义）",
+		pi.provider === null && warnings.length > 0,
+		JSON.stringify({ provider: pi.provider, warnings }),
+	);
+	await bad.close();
+}
+{
+	// 入口文件本身必须是合法 pi 扩展入口形状：default export 是函数，
+	// 不是模块级副作用（pi loader 按 pi.extensions 逐个 import 工厂）
+	check("provider-only 默认导出是函数", typeof facadeProviderOnly === "function", typeof facadeProviderOnly);
 }
 
 console.log(fail === 0 ? `全部通过（${pass} 条）` : `${fail} 条失败，${pass} 条通过`);

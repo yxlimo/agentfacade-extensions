@@ -8,8 +8,8 @@ import type { PiProviderConfig } from "../catalog.ts";
 
 export const EXPECTED: PiProviderConfig = {
   "name": "AgentFacade (main route)",
-  "baseUrl": "http://gateway.example:6450",
-  "api": "anthropic-messages",
+  "baseUrl": "http://gateway.example:6450/openai/v1",
+  "api": "openai-responses",
   "apiKey": "public",
   "models": [
     {
@@ -38,8 +38,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -68,8 +67,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -98,8 +96,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -128,8 +125,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -158,8 +154,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -188,8 +183,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -218,8 +212,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -248,8 +241,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -278,8 +270,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -308,8 +299,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -338,8 +328,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -368,8 +357,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -398,8 +386,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -428,8 +415,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -458,8 +444,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -488,8 +473,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     },
     {
@@ -518,8 +502,7 @@ export const EXPECTED: PiProviderConfig = {
         "cacheWrite": 0
       },
       "compat": {
-        "forceAdaptiveThinking": true,
-        "sendSessionAffinityHeaders": true
+        "sessionAffinityFormat": "openai",
       }
     }
   ]

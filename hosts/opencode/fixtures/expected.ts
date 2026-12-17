@@ -6,6 +6,14 @@
 //
 // 文件名叫 expected 而不是 fixtures.json：这里**没有**网关报文的拷贝。网关报文的形状只留一份
 // （在 core 的测试里），agent 这一层只认 ModelSpec。
+//
+// 默认口径已切到 responses（这一版）：
+// 默认口径为 responses：
+//   · package 默认 openai-compatible-responses；baseURL 默认 <gw>/openai/v1（pkg=anthropic 时回 <gw>/anthropic/v1）；
+//   · variants 默认 responses 形状：每档 { id, settings: { reasoningEffort, reasoningSummary:"auto",
+//     include:["reasoning.encrypted_content"] } }，off/none 档 id="none" 且不带 reasoningEffort。
+//     reasoning 但 efforts 为空的 toggle 两条见 bare/zeros：{id:"none", settings:{}} 与
+//     {id:"high", settings:{reasoningEffort:"high", reasoningSummary:"auto", include:[...]}}。
 
 import type { OpencodeV2Payload } from "../v2.ts";
 
@@ -27,8 +35,8 @@ export const EXPECTED: OpencodeV2Payload = {
     id: "agentfacade",
     name: "AgentFacade (main route)",
     activation: "enabled",
-    package: "@opencode/ai/providers/anthropic",
-    settings: { baseURL: "http://gateway.example:6450/v1", apiKey: "public" },
+    package: "@opencode/ai/providers/openai-compatible-responses",
+    settings: { baseURL: "http://gateway.example:6450/openai/v1", apiKey: "public" },
   },
   models: [
     {
@@ -37,14 +45,12 @@ export const EXPECTED: OpencodeV2Payload = {
       providerID: "agentfacade",
       name: "Coder A",
       capabilities: CAPABILITIES,
-      // 档位走 variants（v2 没有 capabilities.reasoning，可选档位就挂在这一格）：
-      // off 落成 disabled 那一条，其余每档一条 adaptive 并带上同名 effort —— id 用网关原字符串，
-      // 因为 opencode 拿 id 当选择项的键，改名等于换掉用户已经选中的那一档
+      // off 落成 none 且不带 reasoningEffort，其余每档一条 responses 形状并带同名 effort —— id 用网关原字符串
       variants: [
-        { id: "none", settings: { thinking: { type: "disabled" } } },
-        { id: "low", settings: { thinking: { type: "adaptive", display: "summarized", effort: "low" } } },
-        { id: "high", settings: { thinking: { type: "adaptive", display: "summarized", effort: "high" } } },
-        { id: "max", settings: { thinking: { type: "adaptive", display: "summarized", effort: "max" } } },
+        { id: "none", settings: {} },
+        { id: "low", settings: { reasoningEffort: "low", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+        { id: "high", settings: { reasoningEffort: "high", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+        { id: "max", settings: { reasoningEffort: "max", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
       ],
       time: { released: 0 },
       cost: [],
@@ -58,16 +64,14 @@ export const EXPECTED: OpencodeV2Payload = {
       providerID: "agentfacade",
       name: "Deepseek Harness Manager",
       capabilities: CAPABILITIES,
-      // 上游报的档位原样带着 default / xhigh：variant id 是自由字符串（实测形状，不是按名字推断），
-      // 所以网关报什么就摆什么；off 仍旧是 disabled 那一条
       variants: [
-        { id: "none", settings: { thinking: { type: "disabled" } } },
-        { id: "default", settings: { thinking: { type: "adaptive", display: "summarized", effort: "default" } } },
-        { id: "low", settings: { thinking: { type: "adaptive", display: "summarized", effort: "low" } } },
-        { id: "medium", settings: { thinking: { type: "adaptive", display: "summarized", effort: "medium" } } },
-        { id: "high", settings: { thinking: { type: "adaptive", display: "summarized", effort: "high" } } },
-        { id: "xhigh", settings: { thinking: { type: "adaptive", display: "summarized", effort: "xhigh" } } },
-        { id: "max", settings: { thinking: { type: "adaptive", display: "summarized", effort: "max" } } },
+        { id: "none", settings: {} },
+        { id: "default", settings: { reasoningEffort: "default", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+        { id: "low", settings: { reasoningEffort: "low", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+        { id: "medium", settings: { reasoningEffort: "medium", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+        { id: "high", settings: { reasoningEffort: "high", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+        { id: "xhigh", settings: { reasoningEffort: "xhigh", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+        { id: "max", settings: { reasoningEffort: "max", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
       ],
       time: { released: 0 },
       cost: [],
@@ -95,11 +99,11 @@ export const EXPECTED: OpencodeV2Payload = {
       providerID: "agentfacade",
       name: "bare",
       capabilities: CAPABILITIES,
-      // reasoning 但网关一个档位都没报：不是「关掉思考」，而是二态 toggle（none / thinking）两条，
-      // 少给这一对用户就没有开思考的入口 —— 空档位与不支持是两件事
+      // reasoning 但网关一个档位都没报：responses 口径的 toggle 两条——
+      // none 不带任何 reasoning 设置，thinking 只带 reasoningSummary 与 include（没有档位可填 reasoningEffort）
       variants: [
-        { id: "none", settings: { thinking: { type: "disabled" } } },
-        { id: "thinking", settings: { thinking: { type: "adaptive", display: "summarized" } } },
+        { id: "none", settings: {} },
+        { id: "high", settings: { reasoningEffort: "high", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
       ],
       time: { released: 0 },
       cost: [],
@@ -115,8 +119,8 @@ export const EXPECTED: OpencodeV2Payload = {
       name: "zeros",
       capabilities: CAPABILITIES,
       variants: [
-        { id: "none", settings: { thinking: { type: "disabled" } } },
-        { id: "thinking", settings: { thinking: { type: "adaptive", display: "summarized" } } },
+        { id: "none", settings: {} },
+        { id: "high", settings: { reasoningEffort: "high", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
       ],
       time: { released: 0 },
       cost: [],
@@ -131,13 +135,12 @@ export const EXPECTED: OpencodeV2Payload = {
       providerID: "agentfacade",
       name: "Weird",
       capabilities: CAPABILITIES,
-      // 网关这份档位既拼错（midium）又重复（high 两次）：照原样搬，不去重不改名 ——
-      // 这一层没有资格替网关猜它想说什么，去重那条规则将来该定在哪层要先有实测再谈
+      // 网关这份档位既拼错（midium）又重复（high 两次）：照原样搬，不去重不改名
       variants: [
-        { id: "high", settings: { thinking: { type: "adaptive", display: "summarized", effort: "high" } } },
-        { id: "none", settings: { thinking: { type: "disabled" } } },
-        { id: "midium", settings: { thinking: { type: "adaptive", display: "summarized", effort: "midium" } } },
-        { id: "high", settings: { thinking: { type: "adaptive", display: "summarized", effort: "high" } } },
+        { id: "high", settings: { reasoningEffort: "high", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+        { id: "none", settings: {} },
+        { id: "midium", settings: { reasoningEffort: "midium", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+        { id: "high", settings: { reasoningEffort: "high", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
       ],
       time: { released: 0 },
       cost: [],

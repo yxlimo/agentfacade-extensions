@@ -1,22 +1,17 @@
-// 探活：按模型发一条最小 chat 请求，把「能不能用」翻成分好的状态。
-// 分类、并发、超时、去重都在这一层；agent 只接线与显示，不重新解释状态码。
-// 探活不是派单闸门：这里的语义只覆盖已知的那几种失败，不能替代真实请求。
+// 探活：只探网关本身是否存活——GET /health 一次，不逐模型发请求。
+// 这个插件只负责同步模型；某个模型此刻能不能用不归它管，探活回答不了也不假装回答。
+// 分类、超时、取消都在这一层；agent 只接线与显示，不重新解释状态码。
+import { gatewayUrl } from "./gateway.ts";
 
-import { gatewayUrl, MODELS_DIALECT } from "./gateway.ts";
-
-export type ProbeStatus =
-  | "ok"
-  | "quota"
-  | "auth"
-  | "missing"
-  | "throttled"
-  | "upstream"
-  | "unreachable"
-  | "timeout"
-  | "cancelled"
-  | "unclassified";
-
+/**
+ * 网关存活探活的状态。只判网关本身活没活，不判某个模型能不能用：
+ * ok = /health 回 200 且 status==="ok"；unreachable = 连不上；auth = 401/403（密钥问题）；
+ * timeout = 超时；cancelled = 调用方取消；unclassified = 其余（含非 200、非 JSON、status 不是 ok）。
+ * 旧的 quota/missing/throttled/upstream 是逐模型分类的词，本插件不再产出，枚举里删掉避免误导（见 docs/design.md）。
+ */
+export type ProbeStatus = "ok" | "auth" | "unreachable" | "timeout" | "cancelled" | "unclassified";
 export interface ProbeResult {
+  /** 要展示给用户的模型名；探活只问了网关一次，每条结果里的 latencyMs 是同一次请求的总耗时 */
   model: string;
   status: ProbeStatus;
   /** 拿到了响应才有；fetch 自己抛错时没有 */
@@ -29,6 +24,7 @@ export interface ProbeResult {
 export interface ProbeOptions {
   gateway: string;
   apiKey?: string;
+  /** 要展示的模型名清单：探活只问网关一次，结果逐条同状态。签名保留，语义从「逐个发请求」变成「展示清单」 */
   models: readonly string[];
   timeoutMs?: number;
   concurrency?: number;
@@ -42,7 +38,7 @@ const DEFAULT_CONCURRENCY = 4;
 const MAX_DETAIL_CHARS = 400;
 // 分类只需要错误体里的一小段线索：先截到这个上限再压平/解析，免得几 MB 的正文被复制三份
 const MAX_BODY_CHARS = 4096;
-const CHAT_PATH = "/v1/chat/completions";
+const HEALTH_PATH = "/health";
 
 function positiveOr(value: number | undefined, fallback: number): number {
   // 非法值一律回落默认值：尤其 concurrency 不能留 0 —— 零 worker 会让 Promise.all([]) 静默返回空表
@@ -63,9 +59,11 @@ export function probePlan(
 ): ProbePlan {
   const timeoutMs = positiveOr(options.timeoutMs, DEFAULT_TIMEOUT_MS);
   // concurrency 0 钳回默认值而不是 1：1 会把全量探活拉成串行，默认值才是设计里的节奏；关键是绝不留零 worker
+  // 只发一次请求：并发数只为签名兼容保留口径，不再决定最坏耗时——最坏就是一次超时预算
   const concurrency = positiveOr(options.concurrency, DEFAULT_CONCURRENCY);
   const count = Number.isFinite(modelCount) && modelCount > 0 ? Math.trunc(modelCount) : 0;
-  return { count, timeoutMs, concurrency, worstMs: Math.ceil(count / concurrency) * timeoutMs };
+  // 只探网关一次：最坏耗时是一次请求预算，与展示几个模型名无关
+  return { count, timeoutMs, concurrency, worstMs: timeoutMs };
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -93,10 +91,12 @@ function firstString(values: readonly unknown[]): string {
 }
 
 interface BodyInfo {
-  /** 整个错误体的压平文本，用来认那些不在 message 字段里的关键词 */
+  /** status 字段（网关自己声明的存活标志）；不是字符串就按没声明处理 */
+  status: string;
+  /** 整个错误体的压平文本，unclassified 时进 detail */
   raw: string;
+  /** 错误体里读得出的可读原因（message 优先） */
   message: string;
-  upstream: string;
 }
 
 /** 错误体解析必须容错：非 JSON、空体、超长体都只是「没有可读原因」，不能再抛一次错 */
@@ -114,63 +114,29 @@ async function readBody(response: Response): Promise<BodyInfo> {
   try {
     payload = JSON.parse(raw);
   } catch {
-    return { raw: text, message: "", upstream: "" };
+    return { status: "", raw: text, message: "" };
   }
   const root = asRecord(payload);
   const error = asRecord(root.error);
-  // 上游原文有的一层挂在 error 下、有的直接挂在根上：两处都看，detail 才留得住原文
-  const upstreamRaw = root.upstream ?? error.upstream;
-  const upstream = asRecord(upstreamRaw);
   return {
+    status: typeof root.status === "string" ? root.status : "",
     raw: text,
     message: firstString([error.message, root.message, root.error, root.detail]),
-    upstream: firstString([upstream.message, upstream.body, upstream.error, upstream.response, root.upstream, error.upstream]),
   };
 }
 
-function allText(body: BodyInfo): string {
-  return `${body.raw} ${body.message} ${body.upstream}`.toLowerCase();
-}
-
-function quotaWords(body: BodyInfo): boolean {
-  const text = allText(body);
-  return text.includes("exceed quota limit") || text.includes("quota exceeded") || text.includes("insufficient_quota");
-}
-
-/** 502 常被网关用来包上游的 400/403：错误体里找得到上游状态或它的原文才算 upstream（额度词已在 classify 先行拦走） */
-function wrappedUpstream(body: BodyInfo): boolean {
-  const text = allText(body);
-  // 单独的 code/status 太通用（网关自己的 code:403 不算上游证据）：必须有 upstream/provider 同现才认
-  if (/\b(?:upstream|provider)\b/.test(text)) {
-    if (/(?:upstream|provider)[^0-9]{0,24}\b(?:400|403)\b/.test(text)) return true;
-    if (/\b(?:400|403)\b[^0-9]{0,24}(?:upstream|provider)/.test(text)) return true;
-    if (/(?:statuscode|status|code)[^0-9]{0,24}\b(?:400|403)\b/.test(text)) return true;
-  }
-  return false;
-}
-
+/** 探活只判网关存活：200 且 status==="ok" → ok；401/403 → auth；其余一律 unclassified（detail 带 HTTP 码与摘要） */
 function classify(status: number, body: BodyInfo): ProbeStatus {
-  if (status === 200) return "ok";
+  if (status === 200 && body.status === "ok") return "ok";
   if (status === 401 || status === 403) return "auth";
-  // HTTP 402 就是 Payment Required，不看正文：词表只作其它状态的辅助，且让 401/403/404/429 的状态码判定先于词表
-  if (status === 402) return "quota";
-  if (status === 404) return "missing";
-  if (status === 429) return "throttled";
-  // 额度耗尽对应充值/换号、重试无用，上游故障或请求被上游拒绝才单列 upstream：两种状态的动作不同。
-  // 网关常把额度错误包进 502，所以额度词先于 502 的上游标记判定——否则同一个额度语义会因用词落进两个状态
-  if (quotaWords(body)) return "quota";
-  if (status === 502 && wrappedUpstream(body)) return "upstream";
   return "unclassified";
 }
 
 function httpDetail(status: number, body: BodyInfo, apiKey: string | undefined): string {
-  // 502 要留上游原文摘要，否则看到「Bad Gateway」还是不知道模型到底为什么不行
-  const detail =
-    status === 502 && body.upstream !== ""
-      ? [body.message, body.upstream].filter((part) => part !== "").join(" | ")
-      : body.message || body.raw || `HTTP ${status}`;
-  return truncate(redact(detail, apiKey));
+  const detail = body.message || body.raw || `HTTP ${status}`;
+  return truncate(redact(`HTTP ${status} ${detail}`, apiKey));
 }
+
 
 function thrownStatus(error: unknown, timedOut: boolean): ProbeStatus {
   if (timedOut || (error instanceof Error && error.name === "AbortError")) return "timeout";
@@ -193,18 +159,17 @@ function thrownDetail(error: unknown, timedOut: boolean, timeoutMs: number, apiK
   return truncate(redact(detail || "request failed", apiKey));
 }
 
-function cancelledResult(model: string, started: number): ProbeResult {
-  // 调用方取消不是超时也不是模型的问题：单列状态，让宿主能如实说「已取消」
-  return { model, status: "cancelled", detail: "cancelled by caller", latencyMs: Date.now() - started };
-}
-
-async function probeOne(
-  model: string,
+/**
+ * 只问网关一次：GET <gw>/health。
+ * 认的是网关自己的存活标志 `status==="ok"`；不解析 providers 之类的细节字段（Go 口只有这一项，旧口多带字段都无所谓）。
+ * 返回单次判定 + 整次耗时，逐模型摊开由 probeModels 做。
+ */
+async function probeHealth(
   url: string,
   options: ProbeOptions,
   timeoutMs: number,
   run: typeof fetch,
-): Promise<ProbeResult> {
+): Promise<{ status: ProbeStatus; httpStatus?: number; detail?: string; latencyMs: number }> {
   const started = Date.now();
   const controller = new AbortController();
   let timedOut = false;
@@ -227,38 +192,35 @@ async function probeOne(
     timedOut = true;
     controller.abort();
   }, timeoutMs);
-  if (cancelled) return cancelledResult(model, started);
+  if (cancelled) return { status: "cancelled", detail: "cancelled by caller", latencyMs: Date.now() - started };
   try {
     const response = await Promise.race([run(url, {
-      method: "POST",
+      method: "GET",
       headers: {
         accept: "application/json",
-        "content-type": "application/json",
         ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}),
       },
-      body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }], max_tokens: 1 }),
       signal: controller.signal,
     }), onCancel]);
     // 外层取消先到：不读 body，也不把取消洗成任何 HTTP 状态
-    if (response === "cancelled") return cancelledResult(model, started);
+    if (response === "cancelled") return { status: "cancelled", detail: "cancelled by caller", latencyMs: Date.now() - started };
     // 假 fetch 可以不理 signal：定时器已经响了就按超时算，不让迟到的响应把它洗成 ok
     if (timedOut) {
-      return { model, status: "timeout", detail: `timed out after ${timeoutMs}ms`, latencyMs: Date.now() - started };
+      return { status: "timeout", detail: `timed out after ${timeoutMs}ms`, latencyMs: Date.now() - started };
     }
-    if (cancelled) return cancelledResult(model, started);
+    if (cancelled) return { status: "cancelled", detail: "cancelled by caller", latencyMs: Date.now() - started };
     const body = await readBody(response);
-    if (cancelled) return cancelledResult(model, started);
+    if (cancelled) return { status: "cancelled", detail: "cancelled by caller", latencyMs: Date.now() - started };
+    const status = classify(response.status, body);
     return {
-      model,
-      status: classify(response.status, body),
+      status,
       httpStatus: response.status,
-      ...(response.status === 200 ? {} : { detail: httpDetail(response.status, body, options.apiKey) }),
+      ...(status === "ok" ? {} : { detail: httpDetail(response.status, body, options.apiKey) }),
       latencyMs: Date.now() - started,
     };
   } catch (error) {
-    if (cancelled) return cancelledResult(model, started);
+    if (cancelled) return { status: "cancelled", detail: "cancelled by caller", latencyMs: Date.now() - started };
     return {
-      model,
       status: thrownStatus(error, timedOut),
       detail: thrownDetail(error, timedOut, timeoutMs, options.apiKey),
       latencyMs: Date.now() - started,
@@ -269,23 +231,22 @@ async function probeOne(
   }
 }
 
-/** 一条模型独立成败；输出顺序与去重后的输入一致，在途请求数不超过 concurrency */
+/**
+ * 探网关本身：只发一次 GET /health，判定逐条摊到展示清单上（每条同状态、同延迟）。
+ * 签名与旧逐模型探活兼容（models 仍是入参），但语义只剩「向用户展示这几条」。
+ */
 export async function probeModels(options: ProbeOptions): Promise<ProbeResult[]> {
   const unique = [...new Set(options.models)];
   const plan = probePlan(unique.length, options);
   if (plan.count === 0) return [];
-  // 探活和目录一样显式锁方言：默认方言一改，分类会静默错，而请求照样 200
-  const url = gatewayUrl(options.gateway, CHAT_PATH, `dialect=${MODELS_DIALECT}`);
+  const url = gatewayUrl(options.gateway, HEALTH_PATH);
   const run = options.fetchImpl ?? fetch;
-  const results: ProbeResult[] = [];
-  let next = 0;
-  const workers = Array.from({ length: Math.min(plan.concurrency, plan.count) }, async () => {
-    for (;;) {
-      const index = next++;
-      if (index >= unique.length) return;
-      results[index] = await probeOne(unique[index], url, options, plan.timeoutMs, run);
-    }
-  });
-  await Promise.all(workers);
-  return results;
+  const verdict = await probeHealth(url, options, plan.timeoutMs, run);
+  return unique.map((model) => ({
+    model,
+    status: verdict.status,
+    ...(verdict.httpStatus === undefined ? {} : { httpStatus: verdict.httpStatus }),
+    ...(verdict.detail === undefined ? {} : { detail: verdict.detail }),
+    latencyMs: verdict.latencyMs,
+  }));
 }

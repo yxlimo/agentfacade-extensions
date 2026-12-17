@@ -8,6 +8,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 import { isHttpUrl, resolveGateway, type GatewayCandidate, type GatewayConfigRead, type GatewayConfigSource, type ResolvedGateway } from "./gateway.ts";
+import { DEFAULT_FACADE_API, resolveFacadeApi, type ResolveApiResult } from "./protocol.ts";
 
 /** host 传比环境变量更高的候选时要造这个形状，再导出省得各处绕回 gateway.ts */
 export type { GatewayCandidate } from "./gateway.ts";
@@ -112,6 +113,53 @@ function readLegacyConfig(home: string): GatewayConfigRead {
     return { value: "" };
   }
 }
+/** 严格读一份配置文件顶层的 "api" 字段：文件缺失 / 没有这个键 → raw undefined；JSON 坏 / 类型不对 → error（与 readConfigAt 同口径） */
+function readApiRaw(home: string, segments: readonly string[], display: string): { raw?: string; error?: string } {
+  const file = fileAt(home, segments);
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return {};
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch (error) {
+    return { error: `${display} is not valid JSON: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return {};
+  const api = (data as Record<string, unknown>).api;
+  if (api === undefined) return {};
+  if (typeof api !== "string") {
+    return { error: `${display} "api" must be a string, got ${JSON.stringify(api)}` };
+  }
+  return { raw: api };
+}
+
+/** 旧路径的 api 读取是宽松的：坏文件 / 没有这个键 / 不是字符串都按没配（与 readLegacyConfig 同口径） */
+function readLegacyApiRaw(home: string): string | undefined {
+  try {
+    const data: unknown = JSON.parse(fs.readFileSync(fileAt(home, LEGACY_SEGMENTS), "utf8"));
+    const api = typeof data === "object" && data !== null ? (data as Record<string, unknown>).api : undefined;
+    return typeof api === "string" ? api : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * config.json 顶层 "api" 的解析结果：严格文件优先、宽松的旧名文件其次、都没写走默认协议。
+ * 写错的协议值报错，不静默降级；宿主自己的配置面（优先级更高）不在这里，调用方自己排。
+ */
+export function resolveConfiguredApi(home: string = os.homedir()): ResolveApiResult {
+  const strict = readApiRaw(home, CONFIG_SEGMENTS, "~/.config/agentfacade/config.json");
+  if (strict.error !== undefined) return { ok: false, error: strict.error };
+  if (strict.raw !== undefined && strict.raw.trim() !== "") return resolveFacadeApi(strict.raw, "config file");
+  const legacy = readLegacyApiRaw(home);
+  if (legacy !== undefined && legacy.trim() !== "") return resolveFacadeApi(legacy, "legacy config file");
+  return { ok: true, api: DEFAULT_FACADE_API };
+}
 
 // ── 配置文件：写（connect 用） ────────────────────────────────────────────
 
@@ -171,9 +219,10 @@ export function resolveFacadeGateway(options: FacadeGatewayOptions): ResolvedGat
     { label: CONFIG_LABEL, read: () => readFacadeConfig(home) },
     { label: LEGACY_LABEL, read: () => readLegacyConfig(home) },
   ];
-  return resolveGateway({
+  const resolved = resolveGateway({
     candidates: [...(options.extraCandidates ?? []), ...envCandidates],
     config: sources,
     fallback: DEFAULT_GATEWAY,
   });
+  return resolved;
 }

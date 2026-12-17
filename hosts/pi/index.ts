@@ -4,7 +4,8 @@
 
 import os from "node:os";
 
-import { normalizeGatewayInput, writeFacadeConfig } from "../../core/gateway-config.ts";
+import { normalizeGatewayInput, resolveConfiguredApi, writeFacadeConfig } from "../../core/gateway-config.ts";
+import { DEFAULT_FACADE_API, resolveFacadeApi, type FacadeApi } from "../../core/protocol.ts";
 import { resolveHostAuthKey, writeAuthKeyAt } from "../../core/auth.ts";
 import { startCatalogPolling, type PollerTimers } from "../../core/poll.ts";
 import type { FetchOptions } from "../../core/gateway.ts";
@@ -66,6 +67,8 @@ export interface PluginState {
   registered: boolean;
   /** 网关密钥；空串表示没有（网关 public 模式）。显示只说来源，从不打印钥匙本身 */
   apiKey: string;
+  /** 当前协议：Options.api > config.json 的 "api" > 默认 responses。在 refresh 里解析一次并写回这里 */
+  api: FacadeApi;
 }
 
 /** 工厂的注入点，只有测试会用；生产路径全走默认值 */
@@ -79,6 +82,8 @@ export interface PluginOptions {
   timers?: PollerTimers;
   /** 探活的注入点；超时预算与目录拉取的不是一回事（探活默认 15 秒） */
   probe?: Pick<ProbeOptions, "fetchImpl" | "timeoutMs" | "concurrency">;
+  /** 协议覆盖：优先级高于 config.json 的 "api"；不给就走 config.json → 默认 responses */
+  api?: string;
 }
 
 const PREFIX = "[facade-models]";
@@ -113,10 +118,20 @@ export async function refresh(
     home: options.home,
     warn: options.warn ?? ((message: string) => console.warn(`${PREFIX} ${message}`)),
   });
+  // 协议解析：宿主选项 > config.json 的 "api" > 默认 responses。写错的值整轮报错，不静默降级（与地址解析同口径）
+  const resolvedApi =
+    options.api !== undefined
+      ? resolveFacadeApi(options.api, "plugin options")
+      : resolveConfiguredApi(options.home);
+  if (!resolvedApi.ok) {
+    state.lastError = resolvedApi.error;
+    return { ok: false, cancelled: false, error: resolvedApi.error };
+  }
+  state.api = resolvedApi.api;
   const deps: SyncDeps<PiModelEntry> = {
     // 地址优先级是 pi 的事，core 只拿到排好序的候选
     resolve: () => resolveGateway(options.env ?? process.env, options.home),
-    toHost: (specs) => specs.map(toPiModelEntry),
+    toHost: (specs) => specs.map((spec) => toPiModelEntry(spec, state.api)),
     // 超时预算也是 pi 的：扩展工厂在启动路径上被 await
     fetchOptions: {
       ...options.fetchOptions,
@@ -140,7 +155,7 @@ export async function refresh(
 }
 
 function configFor(state: PluginState, refreshModels: (context: RefreshContext) => Promise<PiModelEntry[]>) {
-  return { ...toProviderConfig(state.gateway, state.apiKey === "" ? API_KEY : state.apiKey, state.models), refreshModels };
+  return { ...toProviderConfig(state.gateway, state.apiKey === "" ? API_KEY : state.apiKey, state.models, state.api), refreshModels };
 }
 
 /** 给 /agentfacade（与别名 /facade-models）用的那几行。英文：用户可见 */
@@ -160,6 +175,7 @@ export function describe(state: PluginState): string[] {
     `Last refresh: ${when}`,
   ];
   lines.push(`API key: ${state.apiKey === "" ? "none (gateway public mode)" : "set"}`);
+  lines.push(`API: ${state.api}`);
   if (state.lastError !== null) lines.push(`Last refresh failed: ${state.lastError}`);
   return lines;
 }
@@ -177,6 +193,7 @@ export default async function facadeModels(pi: PiExtensionApi, options: PluginOp
     lastError: null,
     registered: false,
     apiKey: "",
+    api: DEFAULT_FACADE_API,
   };
 
   // pi 用返回值整体替换现有模型：失败时交回上一次成功的清单，取消则完全安静
@@ -322,7 +339,7 @@ export default async function facadeModels(pi: PiExtensionApi, options: PluginOp
   };
 
   pi.registerCommand("agentfacade", {
-    description: "Show the AgentFacade gateway model catalog; /agentfacade connect <address> writes ~/.config/agentfacade/config.json and re-fetches; refresh re-fetches; probe [models...] checks each model (reference only, not a gate)",
+    description: "Show the AgentFacade gateway model catalog; /agentfacade connect <address> writes ~/.config/agentfacade/config.json and re-fetches; refresh re-fetches; probe checks gateway liveness only (reference only, not a gate)",
     handler: handleCommand,
   });
   // 别名：老名字保留

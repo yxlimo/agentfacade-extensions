@@ -4,13 +4,24 @@
 
 import type { FetchOptions } from "../../core/gateway.ts";
 import { resolveHostAuthKey } from "../../core/auth.ts";
+import { resolveConfiguredApi } from "../../core/gateway-config.ts";
+import { resolveFacadeApi } from "../../core/protocol.ts";
 import { startCatalogPolling, type CatalogPoller, type PollerTimers } from "../../core/poll.ts";
 import { syncCatalog, type SyncDeps, type SyncState } from "../../core/sync.ts";
-import { DEFAULT_API, DEFAULT_API_KEY_ENV, DEFAULT_DISPLAY_NAME, toProviderProfile, type PiAiProviderProfile } from "./provider.ts";
+import { DEFAULT_API_KEY_ENV, DEFAULT_DISPLAY_NAME, toProviderProfile, type PiAiProviderProfile } from "./provider.ts";
 import { DEFAULT_TIMEOUT_MS, resolveDshGateway } from "./gateway-source.ts";
-import { pickNamespace, probeCapabilities, writeProvider, type Capabilities, type SettingsHost } from "./settings-sync.ts";
+import {
+  checkProviderWritable,
+  describeEntry,
+  pickNamespace,
+  probeCapabilities,
+  writeProvider,
+  type Capabilities,
+  type SettingsDescriptor,
+  type SettingsHost,
+} from "./settings-sync.ts";
 
-import { registerSessionHeaders, type DshEventHost } from "./session-headers.ts";
+import { registerSessionHeaders } from "./session-headers.ts";
 /** 插件名（cordis 侧显示用） */
 export const name = "agentfacade-models";
 
@@ -27,22 +38,28 @@ export const PROVIDER_NAME = "agentfacade";
 /** 日志前缀。dsh 的日志里一眼能捞出来 */
 const PREFIX = "[agentfacade-models/dsh]";
 
+/** dsh 的插件并发激活：llm-pi-ai 的 settings 条目要等它的 fiber ACTIVE 才会出现在 describe() 里 */
+const DEFAULT_SETTINGS_READY_TIMEOUT_MS = 5000;
+
 /** dsh 传给插件的 context 里本插件用到的部分：只声明用到的成员，形状照已安装包的 `.d.ts` 缩到最小 */
 export interface DshPluginContext {
   settings?: SettingsHost;
   /** agent 的日志通道；没有就退到 console */
   logger?: { info?: (message: string) => void; warn?: (message: string) => void; error?: (message: string) => void };
-  /** agent 启动时可以带取消信号；测试构造假的即可 */
-  signal?: AbortSignal;
-  /** cordis 的事件注册 API（类型包不在依赖里）；没有就跳过会话头注册，不影响模型同步 */
-  on?: DshEventHost["on"];
+  /**
+   * cordis 的事件注册 API（类型包不在依赖里）：本插件既订阅 settings/document-updated 等启动事件，
+   * 也注册请求头钩子，回调签名各不相同；没有就跳过需要它的那部分。
+   */
+  on?: (name: string, listener: (...args: any[]) => unknown, options?: { global?: boolean; prepend?: boolean }) => unknown;
+  /** 取服务（如 loader）：显式查服务不需要 inject；没有就返回 undefined */
+  get?: (name: string) => unknown;
 }
 
 /** 插件配置（cordis patch 里 `config:` 那一格）。全部字段都有默认值 */
 export interface DshPluginConfig {
   /** provider 路由名，默认 agentfacade */
   providerName?: string;
-  /** 上游协议，默认 openai-completions */
+  /** 上游协议，默认 openai-responses（config.json 的 "api" 排在它前面、手动值排最前） */
   api?: string;
   /** 密钥环境变量名，默认见 DEFAULT_API_KEY_ENV；**不写密钥本身** */
   apiKeyEnv?: string;
@@ -56,6 +73,8 @@ export interface DshPluginConfig {
   fetchImpl?: typeof fetch;
   /** 启动时等网关的上限（毫秒） */
   timeoutMs?: number;
+  /** 启动时等 llm-pi-ai 的 settings 条目变为 ACTIVE 的上限（毫秒），默认 5 秒 */
+  settingsReadyTimeoutMs?: number;
   /** 警告通道；默认 console.warn */
   warn?: (message: string) => void;
   /** 轮询间隔（毫秒）；不配就按 DSH_FACADE_REFRESH_MS → FACADE_REFRESH_MS → config.json → 5 分钟 */
@@ -84,6 +103,8 @@ export interface DshState {
   report: SyncReport | null;
   /** 定时轮询器；apply 只挂一次，热重载不会叠出第二个 */
   poller: CatalogPoller | null;
+  /** apply 返回后仍要完成的持久化写；没有待办（或尚未启动）时为 null */
+  ready: Promise<void> | null;
 }
 
 /** apply 的结果。ok:false 时 error 是给人看的一句话 */
@@ -93,7 +114,137 @@ export type SyncReport =
 
 /** 新状态。测试可以自己造一份传给 apply 复用 */
 export function createState(): DshState {
-  return { ns: null, lastGood: null, gateway: "", from: "", lastRefresh: null, lastError: null, writePath: "", capabilities: null, report: null, poller: null };
+  return { ns: null, lastGood: null, gateway: "", from: "", lastRefresh: null, lastError: null, writePath: "", capabilities: null, report: null, poller: null, ready: null };
+}
+
+/** 同步一次的选项 */
+export interface SyncNowOptions {
+  /** `write: false` 只拉清单、不写配置：轮询用这一档，写配置交给「清单真的变了」那一步 */
+  write?: boolean;
+  /**
+   * 启动路径：先把 provider 写进 llm-pi-ai 的内存 volatile 配置（同步触发
+   * loader/volatile-update 注册路由），settings 持久化放到 apply 返回后由 state.ready 等待。
+   */
+  deferPersist?: boolean;
+}
+
+/** 本插件用到的 cordis loader 最小形状（类型包不在依赖里） */
+interface LoaderEntryLike {
+  options?: { id?: unknown; config?: unknown };
+  update?: (options: Record<string, unknown>) => Promise<void> | void;
+}
+interface LoaderLike {
+  entries?: () => Iterable<LoaderEntryLike>;
+}
+
+function loaderOf(ctx: DshPluginContext): LoaderLike | undefined {
+  try {
+    const service = typeof ctx.get === "function" ? ctx.get("loader") : undefined;
+    if (service && typeof (service as LoaderLike).entries === "function") return service as LoaderLike;
+  } catch {
+    // 没有 loader 服务或读取被代理拒绝：走回原来的同步写路径
+  }
+  return undefined;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 只改 llm-pi-ai 条目的 volatile config（entry.update 识别为 volatile-only 时直接提交并 emit
+ * loader/volatile-update，不触发 loader.await）。返回 false 表示找不到条目/没有 loader，由调用方走原路径。
+ */
+async function stageProviderVolatile(
+  ctx: DshPluginContext,
+  ns: string,
+  providerName: string,
+  value: PiAiProviderProfile,
+): Promise<boolean> {
+  const loader = loaderOf(ctx);
+  if (!loader?.entries) return false;
+  let entry: LoaderEntryLike | undefined;
+  for (const candidate of loader.entries()) {
+    if (candidate.options?.id === ns) {
+      entry = candidate;
+      break;
+    }
+  }
+  if (entry === undefined || typeof entry.update !== "function") return false;
+  const current = isPlainRecord(entry.options?.config) ? structuredClone(entry.options.config) : {};
+  const providers = isPlainRecord(current.providers) ? { ...current.providers } : {};
+  providers[providerName] = structuredClone(value);
+  await entry.update({ config: { ...current, providers } });
+  return true;
+}
+
+/** apply 返回后持久化：revision 用最新 describe 重读（包含 volatile 提交带来的 bump）。 */
+function schedulePersist(
+  settings: SettingsHost,
+  caps: Capabilities,
+  descriptor: SettingsDescriptor,
+  providerName: string,
+  value: PiAiProviderProfile,
+  state: DshState,
+  warn: (message: string) => void,
+  log: (message: string) => void,
+  matchedBy: string,
+): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setTimeout(() => {
+      void (async () => {
+        const ns = state.ns ?? descriptor.ns;
+        try {
+          const current = describeEntry(settings, ns) ?? descriptor;
+          const write = await writeProvider({ host: settings, caps, descriptor: current, providerName, value });
+          if (!write.ok) {
+            const error = write.error ?? "settings write failed";
+            state.lastError = error;
+            state.report = {
+              ok: false,
+              cancelled: false,
+              ns,
+              writePath: state.writePath,
+              gateway: state.gateway,
+              from: state.from,
+              error,
+            };
+            warn(`${PREFIX} ${error}`);
+            return;
+          }
+          state.writePath = write.path;
+          state.lastError = null;
+          log(
+            `wrote providers.${providerName} ("${matchedBy}" matched) to settings entry "${ns}" via ${write.path}, ` +
+              `${value.models.length} model(s), api=${value.api}, baseURL=${value.baseURL}`,
+          );
+          state.report = {
+            ok: true,
+            ns,
+            writePath: state.writePath,
+            models: value.models.length,
+            gateway: state.gateway,
+            from: state.from,
+          };
+        } catch (error) {
+          const message = messageOf(error);
+          state.lastError = message;
+          state.report = {
+            ok: false,
+            cancelled: false,
+            ns,
+            writePath: state.writePath,
+            gateway: state.gateway,
+            from: state.from,
+            error: message,
+          };
+          warn(`${PREFIX} ${message}`);
+        } finally {
+          resolve();
+        }
+      })();
+    }, 0);
+  });
 }
 
 /** 同步一次的全流程。启动路径上被 await：第一次请求前 provider 必须就位；state 由调用方给 */
@@ -101,8 +252,7 @@ export async function syncNow(
   ctx: DshPluginContext,
   config: DshPluginConfig = {},
   state: DshState,
-  /** `write: false` 只拉清单、不写配置：轮询用这一档，写配置交给「清单真的变了」那一步 */
-  options: { write?: boolean } = {},
+  options: SyncNowOptions = {},
 ): Promise<SyncReport> {
   const warn = pickWarn(ctx, config);
   const log = (message: string): void => {
@@ -138,7 +288,12 @@ export async function syncNow(
   state.ns = picked.descriptor.ns;
 
   const providerName = config.providerName ?? PROVIDER_NAME;
-  const api = config.api ?? DEFAULT_API;
+  // 协议解析：config.api（手动值）> config.json 的 "api" > 默认 responses；错值不降级，走 fail 出口
+  const configuredApi = config.api === undefined ? resolveConfiguredApi(config.home) : resolveFacadeApi(config.api, "plugin config");
+  if (!configuredApi.ok) {
+    return fail(state, warn, configuredApi.error, PREFIX);
+  }
+  const api = configuredApi.api;
   const apiKeyEnv = config.apiKeyEnv ?? DEFAULT_API_KEY_ENV;
   const displayName = config.displayName ?? DEFAULT_DISPLAY_NAME;
 
@@ -167,7 +322,6 @@ export async function syncNow(
   const fetchOptions: FetchOptions = {
     timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     ...(config.fetchImpl ? { fetchImpl: config.fetchImpl } : {}),
-    ...(ctx.signal ? { signal: ctx.signal } : {}),
     ...(apiKey === "" ? {} : { apiKey }),
   };
 
@@ -179,7 +333,7 @@ export async function syncNow(
     fetchOptions,
   };
 
-  const outcome = await syncCatalog(sync, deps, ctx.signal);
+  const outcome = await syncCatalog(sync, deps);
 
   // 全部字段回写：core 只改「该改的那几个」，这边保证 state 与它一致
   state.gateway = sync.gateway;
@@ -217,6 +371,28 @@ export async function syncNow(
       from: state.from,
     };
   }
+  // 启动路径：先只提交 volatile（同步注册路由，不触发 loader.await），持久化挂到 apply 返回后
+  if (options.deferPersist === true) {
+    const rejection = checkProviderWritable(settings, caps, providerName, value);
+    if (rejection !== null) {
+      state.lastError = rejection;
+      return fail(state, warn, rejection, PREFIX);
+    }
+    if (await stageProviderVolatile(ctx, state.ns, providerName, value)) {
+      state.writePath = "volatile";
+      state.lastError = null;
+      const report: SyncReport = {
+        ok: true,
+        ns: state.ns,
+        writePath: state.writePath,
+        models: value.models.length,
+        gateway: state.gateway,
+        from: state.from,
+      };
+      state.ready = schedulePersist(settings, caps, picked.descriptor, providerName, value, state, warn, log, picked.matchedBy);
+      return report;
+    }
+  }
   const write = await writeProvider({ host: settings, caps, descriptor: picked.descriptor, providerName, value });
   if (!write.ok) {
     state.lastError = write.error ?? "settings write failed";
@@ -232,13 +408,84 @@ export async function syncNow(
   return { ok: true, ns: state.ns, writePath: state.writePath, models: value.models.length, gateway: state.gateway, from: state.from };
 }
 
+/** describe() 里是否已经有那条 llm-pi-ai 的 providers 配置；describe 抛错时按「还没有」处理 */
+function namespaceReady(settings: SettingsHost): boolean {
+  try {
+    return pickNamespace(settings.describe()).ok;
+  } catch {
+    return false;
+  }
+}
+
+/** 释放 cordis 事件订阅：新版可能返回 disposer 函数，也可能返回带 dispose 的 Effect */
+function disposeSubscription(handle: unknown): void {
+  if (typeof handle === "function") {
+    try {
+      handle();
+    } catch {
+      // 卸载失败不影响启动
+    }
+    return;
+  }
+  if (typeof handle === "object" && handle !== null && "dispose" in handle) {
+    const dispose = (handle as { dispose?: unknown }).dispose;
+    if (typeof dispose === "function") {
+      try {
+        dispose.call(handle);
+      } catch {
+        // 同上
+      }
+    }
+  }
+}
+
+/**
+ * 等 llm-pi-ai 的 settings 条目出现在 describe() 里再同步。
+ * dsh 并发激活所有插件，本插件只 inject ["settings"]，会在 llm-pi-ai（inject ["llm"]）还处于加载态时先跑；
+ * settings.describe() 只返回 ACTIVE 条目，此刻看不到 providers，直接失败就永远不会注册路由。
+ * 事件驱动等待，超时后仍让 syncNow 给出原来那句「找不到 llm-pi-ai 条目」的错误。
+ */
+async function waitForSettingsNamespace(ctx: DshPluginContext, settings: SettingsHost, timeoutMs: number): Promise<void> {
+  if (namespaceReady(settings)) return;
+  const on = ctx.on;
+  if (typeof on !== "function") return;
+  const budget = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : DEFAULT_SETTINGS_READY_TIMEOUT_MS;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe: unknown;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      disposeSubscription(unsubscribe);
+      resolve();
+    };
+    try {
+      unsubscribe = on.call(ctx, "settings/document-updated", () => {
+        if (namespaceReady(settings)) finish();
+      });
+    } catch {
+      resolve();
+      return;
+    }
+    timer = setTimeout(finish, budget);
+    // 初次复查：订阅和第一次 describe 之间条目刚好 ACTIVE 时不再等超时
+    if (namespaceReady(settings)) finish();
+  });
+}
+
 /**
  * cordis 的插件入口。cordis 把 apply 的返回值当 effect 收集：函数会被当作卸载钩子，
  * 其余非空值一律 `TypeError: Invalid effect`（第一次真启动时就是挂在这里）。
  * 所以入口不返回报告——报告放进 state.report，describe(state) 也能读。
  */
 export async function apply(ctx: DshPluginContext, config: DshPluginConfig = {}, state: DshState = createState()): Promise<void> {
-  state.report = await syncNow(ctx, config, state);
+  if (ctx.settings && typeof ctx.settings.describe === "function") {
+    await waitForSettingsNamespace(ctx, ctx.settings, config.settingsReadyTimeoutMs ?? DEFAULT_SETTINGS_READY_TIMEOUT_MS);
+  }
+  state.report = await syncNow(ctx, config, state, { deferPersist: true });
+  if (state.ready === null) state.ready = Promise.resolve();
   // 静态 profile headers 装不下按请求变化的会话 id；钩子拿不到父 id，就只写自己这一格
   registerSessionHeaders(ctx, config.providerName ?? PROVIDER_NAME);
   // 二次 apply（热重载、测试复用同一份 state）不挂第二个定时器

@@ -36,6 +36,7 @@ import { createCatalogPoller, DEFAULT_REFRESH_MS, MIN_REFRESH_MS, resolveRefresh
 import {
   DEFAULT_GATEWAY,
   normalizeGatewayInput,
+  resolveConfiguredApi,
   resolveFacadeGateway,
   writeFacadeConfig,
 } from "../gateway-config.ts";
@@ -793,6 +794,149 @@ check(
   modelsUrl("http://gw.example:6450?token=abc"),
 );
 
+
+// ── 协议：默认 responses + base 后缀（实现单新增 core/protocol.ts，入口名以汇报声明为准） ──
+// 为什么动态导入：protocol.ts 还不存在时整份 core 测试会在 import 期抛错、后半段全灭；
+// 动态导入让「缺协议层」只红本节其余用例继续跑（先红后绿的红证据要能指到缺失的导出）。
+console.log("");
+console.log("协议（默认 openai-responses；base 后缀逐字）");
+
+type ProtocolModule = Record<string, unknown>;
+// 首选导出名（汇报里已声明，若实现单换名改这里这一行即可）：
+//   DEFAULT_PROTOCOL / PROTOCOL_BASE_PATHS / protocolBaseUrl(gateway, protocol?)
+const protocolMod: ProtocolModule & { __missing?: string } = await import("../protocol.ts").catch(
+  (error) => ({ __missing: error instanceof Error ? error.message : String(error) }) as ProtocolModule & { __missing?: string },
+);
+function pickExport(mod: Record<string, unknown>, names: readonly string[]): unknown {
+  for (const name of names) if (mod[name] !== undefined) return mod[name];
+  return undefined;
+}
+const DEFAULT_PROTOCOL_VALUE = pickExport(protocolMod, [
+  "DEFAULT_FACADE_API",
+  "DEFAULT_PROTOCOL",
+  "DEFAULT_API",
+  "DEFAULT_GATEWAY_PROTOCOL",
+]);
+const protocolBaseUrlFn = pickExport(protocolMod, [
+  "apiBaseUrl",
+  "protocolBaseUrl",
+  "gatewayBaseUrl",
+  "baseUrlForProtocol",
+  "protocolUrl",
+  "baseForProtocol",
+]);
+function protocolBase(gateway: string, protocol?: string): string {
+  if (typeof protocolBaseUrlFn !== "function") return `(missing protocolBaseUrl export; ${protocolMod.__missing ?? Object.keys(protocolMod).join(",")})`;
+  const fn = protocolBaseUrlFn as (gw: string, p?: string) => unknown;
+  try {
+    return String(protocol === undefined ? fn(gateway) : fn(gateway, protocol));
+  } catch (error) {
+    return `(threw: ${error instanceof Error ? error.message : String(error)})`;
+  }
+}
+
+check(
+  "默认协议逐字是 openai-responses（协议层缺失或默认值不对都会红）",
+  DEFAULT_PROTOCOL_VALUE === "openai-responses",
+  JSON.stringify({ exported: DEFAULT_PROTOCOL_VALUE, missing: protocolMod.__missing ?? null, keys: Object.keys(protocolMod) }),
+);
+check(
+  "默认协议拼 base：根拼出 /openai/v1（不带协议参数时走默认）",
+  protocolBase("http://x:6450") === "http://x:6450/openai/v1",
+  protocolBase("http://x:6450"),
+);
+check(
+  "base 后缀逐字：openai-responses → /openai/v1",
+  protocolBase("http://x:6450", "openai-responses") === "http://x:6450/openai/v1",
+  protocolBase("http://x:6450", "openai-responses"),
+);
+check(
+  "base 后缀逐字：openai-completions → /openai/v1（chat 与 responses 同前缀）",
+  protocolBase("http://x:6450", "openai-completions") === "http://x:6450/openai/v1",
+  protocolBase("http://x:6450", "openai-completions"),
+);
+check(
+  "base 后缀逐字：anthropic-messages → /anthropic/v1",
+  protocolBase("http://x:6450", "anthropic-messages") === "http://x:6450/anthropic/v1",
+  protocolBase("http://x:6450", "anthropic-messages"),
+);
+check(
+  "拼 base 的末尾斜杠归一：http://x:6450/ → http://x:6450/openai/v1（不出现 //openai）",
+  protocolBase("http://x:6450/", "openai-responses") === "http://x:6450/openai/v1",
+  protocolBase("http://x:6450/", "openai-responses"),
+);
+{
+  // 后缀表若导出成常量对象，逐字钉三格；没有这个导出时上面三条已经钉住行为，这条只在存在时拦漂移。
+  const table = pickExport(protocolMod, ["PROTOCOL_BASE_PATHS", "BASE_PATHS", "PROTOCOL_PATHS", "API_BASE_PATHS"]) as Record<string, unknown> | undefined;
+  check(
+    "base 后缀表逐字三格（导出在则钉死，缺导出由上面三条行为用例红）",
+    table === undefined ||
+      (table["openai-responses"] === "/openai/v1" &&
+        table["openai-completions"] === "/openai/v1" &&
+        table["anthropic-messages"] === "/anthropic/v1"),
+    JSON.stringify(table ?? null),
+  );
+}
+
+// config.json 顶层 "api" 字段：合法被读到、非法报错不降级、缺字段走默认。
+// 首选形状：resolveFacadeGateway 的成功结果带 api 字段；实现单若用独立导出函数，在汇报里声明后改本节辅助函数。
+function apiOf(result: unknown): unknown {
+  if (typeof result !== "object" || result === null) return undefined;
+  const rec = result as Record<string, unknown>;
+  return rec.api ?? rec.protocol ?? rec.apiProtocol;
+}
+function facadeWithConfig(body: string): unknown {
+  const home = tempHome();
+  seedConfig(home, body);
+  return resolveConfiguredApi(home);
+}
+{
+  const anthropic = facadeWithConfig('{"gateway":"http://gw.example:6450","api":"anthropic-messages"}');
+  check(
+    'config.json "api":"anthropic-messages" 被解析链读到（手动覆盖入口）',
+    typeof anthropic === "object" && anthropic !== null && (anthropic as { ok?: unknown }).ok === true && apiOf(anthropic) === "anthropic-messages",
+    JSON.stringify(anthropic),
+  );
+  const responses = facadeWithConfig('{"gateway":"http://gw.example:6450","api":"openai-responses"}');
+  check(
+    'config.json "api":"openai-responses" 被读到',
+    typeof responses === "object" && responses !== null && (responses as { ok?: unknown }).ok === true && apiOf(responses) === "openai-responses",
+    JSON.stringify(responses),
+  );
+  const completions = facadeWithConfig('{"gateway":"http://gw.example:6450","api":"openai-completions"}');
+  check(
+    'config.json "api":"openai-completions" 被读到',
+    typeof completions === "object" && completions !== null && (completions as { ok?: unknown }).ok === true && apiOf(completions) === "openai-completions",
+    JSON.stringify(completions),
+  );
+  const missing = facadeWithConfig('{"gateway":"http://gw.example:6450"}');
+  check(
+    "config.json 缺 api 字段 → 走默认协议（结果里的 api 为 undefined 或 openai-responses，绝不编一个别的协议）",
+    typeof missing === "object" &&
+      missing !== null &&
+      (missing as { ok?: unknown }).ok === true &&
+      (apiOf(missing) === undefined || apiOf(missing) === "openai-responses"),
+    JSON.stringify(missing),
+  );
+  const illegal = facadeWithConfig('{"gateway":"http://gw.example:6450","api":"carrier-pigeon"}');
+  check(
+    'config.json "api" 写了未知协议 → 报错点名 api，不降级成默认协议（不悄悄换配置）',
+    typeof illegal === "object" &&
+      illegal !== null &&
+      (illegal as { ok?: unknown }).ok === false &&
+      String((illegal as { error?: unknown }).error ?? "").includes("api"),
+    JSON.stringify(illegal),
+  );
+  const wrongType = facadeWithConfig('{"gateway":"http://gw.example:6450","api":42}');
+  check(
+    'config.json "api" 不是字符串 → 报错点名 api（不是当成没写）',
+    typeof wrongType === "object" &&
+      wrongType !== null &&
+      (wrongType as { ok?: unknown }).ok === false &&
+      String((wrongType as { error?: unknown }).error ?? "").includes("api"),
+    JSON.stringify(wrongType),
+  );
+}
 // ── 拉取：成功与各类失败 ──────────────────────────────────────────────────
 
 console.log("");
@@ -1488,8 +1632,10 @@ console.log("HostAdapter 契约");
 
 // ── 探活：分类、并发、容错 ───────────────────────────────────────────────────
 console.log("");
-console.log("探活（注入 fetch：分类、并发、容错）");
+console.log("探活（只探网关 /health：一次 GET，models 只是展示清单）");
 
+// 新口径：只探网关本身，不再逐模型 POST chat。旧的 quota/auth-on-model/missing/throttled/upstream
+// 分类与 /v1/chat/completions 路径断言全部删除——保留任何一条都会把实现锁在旧语义上。
 const PROBE_GATEWAY = "http://gw.example:6450";
 
 function probeResponse(body: unknown, status = 200): Response {
@@ -1499,19 +1645,20 @@ function probeResponse(body: unknown, status = 200): Response {
   });
 }
 
-/** 按请求体里的 model 回答：探活是一模型一请求，假 fetch 必须看得见是哪一条 */
-function probeFetch(respond: (model: string) => Response | Promise<Response>) {
+/**
+ * 探活专用假 fetch：记录每次请求的 url/method/headers/body（GET 应无 body，记成 null），
+ * 回答由 respond 决定（不再按模型的 body 分发——探活请求里根本不该有模型）。
+ */
+function probeFetch(respond: () => Response | Promise<Response>) {
   const calls: Array<{ url: string; method: string; headers: Record<string, string>; body: unknown }> = [];
   const impl = (async (input: unknown, init?: RequestInit) => {
-    const body: unknown = JSON.parse(String(init?.body ?? "{}"));
     calls.push({
       url: String(input),
       method: init?.method ?? "",
-      headers: init?.headers as Record<string, string>,
-      body,
+      headers: (init?.headers ?? {}) as Record<string, string>,
+      body: init?.body ?? null,
     });
-    const model = (body as Record<string, unknown>).model;
-    return respond(typeof model === "string" ? model : "");
+    return respond();
   }) as unknown as typeof fetch;
   return { impl, calls };
 }
@@ -1521,195 +1668,192 @@ function withoutLatency(results: readonly ProbeResult[]): unknown[] {
   return results.map(({ latencyMs, ...rest }) => rest);
 }
 
+function statusesOf(results: readonly ProbeResult[]): string[] {
+  return results.map((r) => r.status);
+}
+
 {
-  const feed = probeFetch(() => probeResponse({ id: "chatcmpl-1" }));
+  // 主钉子：多模型只发一次 GET /health，不带 dialect、不发 POST、不带逐模型 body；
+  // 结果仍按模型清单逐条交回（models 只是展示清单），每条都是网关健康状态的复制。
+  const feed = probeFetch(() => probeResponse({ status: "ok" }));
   const results = await probeModels({
     gateway: PROBE_GATEWAY,
-    models: ["m1"],
+    models: ["m1", "m2"],
     apiKey: "sk-probe-secret",
     fetchImpl: feed.impl,
   });
   check(
-    "探活请求逐字：chat 路径 / POST / 最小体 / Bearer 头",
+    "探活请求逐字：只发一次 GET <gw>/health，无 dialect、无 body，带 Bearer",
     same(feed.calls, [
       {
-        url: "http://gw.example:6450/v1/chat/completions?dialect=openai",
-        method: "POST",
-        headers: { accept: "application/json", "content-type": "application/json", authorization: "Bearer sk-probe-secret" },
-        body: { model: "m1", messages: [{ role: "user", content: "hi" }], max_tokens: 1 },
+        url: "http://gw.example:6450/health",
+        method: "GET",
+        headers: { accept: "application/json", authorization: "Bearer sk-probe-secret" },
+        body: null,
       },
     ]),
     JSON.stringify(feed.calls),
   );
   check(
-    "200 → ok：HTTP 码保留、成功无 detail",
-    same(withoutLatency(results), [{ model: "m1", status: "ok", httpStatus: 200 }]),
+    "200 + {status:ok} → 每条展示行都是 ok：HTTP 码保留、成功无 detail",
+    same(withoutLatency(results), [
+      { model: "m1", status: "ok", httpStatus: 200 },
+      { model: "m2", status: "ok", httpStatus: 200 },
+    ]),
     JSON.stringify(withoutLatency(results)),
   );
 }
 
 {
-  // 延迟若是写死的 0 或常量，范围断言照样绿：用可控时钟把它钉成逐字快照
+  // 延迟是单次网关请求测出来的：可控时钟下逐字 7ms，且只发一次请求（两次探测会让时钟多走一格）
   const realNow = Date.now;
   let clock = 1000;
   Date.now = () => clock;
   let results: ProbeResult[] = [];
+  let calls = 0;
   try {
     const feed = probeFetch(() => {
       clock += 7;
-      return probeResponse({});
+      calls++;
+      return probeResponse({ status: "ok" });
     });
-    results = await probeModels({ gateway: PROBE_GATEWAY, models: ["m1"], fetchImpl: feed.impl });
+    results = await probeModels({ gateway: PROBE_GATEWAY, models: ["m1", "m2"], fetchImpl: feed.impl });
+    calls = feed.calls.length;
   } finally {
     Date.now = realNow;
   }
   check(
-    "延迟是两次 Date.now 的实测差：逐字 7ms",
-    same(results, [{ model: "m1", status: "ok", httpStatus: 200, latencyMs: 7 }]),
-    JSON.stringify(results),
+    "延迟是那一次 /health 请求的实测差：逐字 7ms，且只发一次请求",
+    same(results, [
+      { model: "m1", status: "ok", httpStatus: 200, latencyMs: 7 },
+      { model: "m2", status: "ok", httpStatus: 200, latencyMs: 7 },
+    ]) && calls === 1,
+    JSON.stringify({ results, calls }),
   );
 
-  const open = probeFetch(() => probeResponse({}));
+  const open = probeFetch(() => probeResponse({ status: "ok" }));
   await probeModels({ gateway: PROBE_GATEWAY, models: ["m1"], fetchImpl: open.impl });
   check(
     "没有密钥 → 不带 authorization（public 模式）",
-    same(open.calls[0].headers, { accept: "application/json", "content-type": "application/json" }),
+    same(open.calls[0].headers, { accept: "application/json" }),
     JSON.stringify(open.calls[0].headers),
   );
 }
 
 {
-  const feed = probeFetch(() => probeResponse({}));
+  const feed = probeFetch(() => probeResponse({ status: "ok" }));
   await probeModels({ gateway: "http://gw.example:6450?token=abc", models: ["m1"], fetchImpl: feed.impl });
   check(
-    "探活地址复用统一拼接：自带 query 时用 & 接，不出现第二个 ?",
-    feed.calls[0].url === "http://gw.example:6450/v1/chat/completions?token=abc&dialect=openai",
-    feed.calls[0].url,
+    "探活地址复用统一拼接：自带 query 时用 & 接，不出现第二个 ?，也不加 dialect",
+    feed.calls.length === 1 && feed.calls[0].url === "http://gw.example:6450/health?token=abc",
+    JSON.stringify(feed.calls),
   );
 }
 
 {
-  const cases: Array<{ name: string; status: number; body: unknown; expected: Record<string, unknown> }> = [
-    { name: "401 → auth", status: 401, body: { error: { message: "invalid api key" } }, expected: { status: "auth", httpStatus: 401, detail: "invalid api key" } },
-    { name: "403 → auth", status: 403, body: { error: { message: "forbidden model" } }, expected: { status: "auth", httpStatus: 403, detail: "forbidden model" } },
-    { name: "402 + exceed quota limit → quota", status: 402, body: { error: { message: "exceed quota limit for coder-a" } }, expected: { status: "quota", httpStatus: 402, detail: "exceed quota limit for coder-a" } },
-    { name: "402 + insufficient_quota → quota", status: 402, body: { error: { message: "insufficient_quota" } }, expected: { status: "quota", httpStatus: 402, detail: "insufficient_quota" } },
-    { name: "402 没有额度关键词 → quota（402 一律 Payment Required，不看正文）", status: 402, body: { error: { message: "upstream account is out of credits" } }, expected: { status: "quota", httpStatus: 402, detail: "upstream account is out of credits" } },
-    { name: "404 → missing（模型 id 不对，动作是改 id）", status: 404, body: { error: { message: "unknown model" } }, expected: { status: "missing", httpStatus: 404, detail: "unknown model" } },
-    { name: "429 → throttled（限流，动作是等一会再来）", status: 429, body: { error: { message: "rate limit exceeded" } }, expected: { status: "throttled", httpStatus: 429, detail: "rate limit exceeded" } },
-    { name: "400 命中额度词 → quota（词表只作其它状态的辅助）", status: 400, body: { error: { message: "insufficient_quota" } }, expected: { status: "quota", httpStatus: 400, detail: "insufficient_quota" } },
-    { name: "其它 2xx（201）→ unclassified，仍然给 detail（只有 200 算 ok）", status: 201, body: "", expected: { status: "unclassified", httpStatus: 201, detail: "HTTP 201" } },
-    { name: "502 包着上游 400 → upstream，detail 留上游原文", status: 502, body: { error: { message: "Bad Gateway", upstream: { status: 400, body: "model coder-a is not allowed in this plan" } } }, expected: { status: "upstream", httpStatus: 502, detail: "Bad Gateway | model coder-a is not allowed in this plan" } },
-    { name: "502 包着 insufficient_quota → quota（额度词优先于上游标记，detail 仍留上游原文）", status: 502, body: { error: { message: "Bad Gateway", upstream: { body: "insufficient_quota from provider" } } }, expected: { status: "quota", httpStatus: 502, detail: "Bad Gateway | insufficient_quota from provider" } },
-    { name: "502 同时有上游 400 与额度词 → quota（额度词优先于上游标记），detail 仍留上游原文", status: 502, body: { error: { message: "Bad Gateway", upstream: { status: 400, body: "provider rejected: quota exceeded" } } }, expected: { status: "quota", httpStatus: 502, detail: "Bad Gateway | provider rejected: quota exceeded" } },
-    { name: "502 没有上游线索 → unclassified（不把 502 一律当上游）", status: 502, body: { error: { message: "Bad Gateway" } }, expected: { status: "unclassified", httpStatus: 502, detail: "Bad Gateway" } },
-    { name: "502 只有自己的 code:403 → unclassified（code 不算上游证据）", status: 502, body: { error: { message: "Bad Gateway", code: 403 } }, expected: { status: "unclassified", httpStatus: 502, detail: "Bad Gateway" } },
-    { name: "502 + 字符串型 upstream 原文 → upstream，detail 留住原文", status: 502, body: { error: { message: "Bad Gateway", upstream: "upstream code 403: plan rejected" } }, expected: { status: "upstream", httpStatus: 502, detail: "Bad Gateway | upstream code 403: plan rejected" } },
-    { name: "其它 500 → unclassified，detail 取 error.message", status: 500, body: { error: { message: "internal boom" } }, expected: { status: "unclassified", httpStatus: 500, detail: "internal boom" } },
+  // 401/403 是网关层面的鉴权失败（不是某个模型没权限了）：逐字钉 auth 与 detail，
+  // 且只发一次请求、每条展示行一致。
+  const cases: Array<{ name: string; status: number; body: unknown; detail: string }> = [
+    { name: "401 → auth", status: 401, body: { error: { message: "invalid api key" } }, detail: "HTTP 401 invalid api key" },
+    { name: "403 → auth", status: 403, body: { error: { message: "forbidden" } }, detail: "HTTP 403 forbidden" },
   ];
   for (const item of cases) {
     const feed = probeFetch(() => probeResponse(item.body, item.status));
-    const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["m1"], fetchImpl: feed.impl });
-    check(item.name, same(withoutLatency(results), [{ model: "m1", ...item.expected }]), JSON.stringify(withoutLatency(results)));
+    const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["m1", "m2"], fetchImpl: feed.impl });
+    check(
+      item.name,
+      same(withoutLatency(results), [
+        { model: "m1", status: "auth", httpStatus: item.status, detail: item.detail },
+        { model: "m2", status: "auth", httpStatus: item.status, detail: item.detail },
+      ]) && feed.calls.length === 1,
+      JSON.stringify({ results: withoutLatency(results), calls: feed.calls.length }),
+    );
   }
 }
 
 {
-  const feed = probeFetch((model) => {
-    if (model === "html") return probeResponse("<html>nope</html>", 503);
-    if (model === "empty") return probeResponse("", 500);
-    return probeResponse({ error: { message: "x".repeat(2000) } }, 500);
-  });
-  const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["html", "empty", "huge"], fetchImpl: feed.impl });
-  check(
-    "非 JSON / 空体 / 超长体都不抛，逐字结果与截断长度",
-    same(withoutLatency(results), [
-      { model: "html", status: "unclassified", httpStatus: 503, detail: "<html>nope</html>" },
-      { model: "empty", status: "unclassified", httpStatus: 500, detail: "HTTP 500" },
-      { model: "huge", status: "unclassified", httpStatus: 500, detail: `${"x".repeat(399)}…` },
-    ]),
-    JSON.stringify(withoutLatency(results)),
-  );
+  // 其余一切都落 unclassified：500、非 JSON、status!=ok、以及旧分类的 402/404/429—
+  // 旧词表（quota/missing/throttled/upstream）删改后这些都只能是「未分类」。
+  const cases: Array<{ name: string; status: number; body: unknown; detailMustInclude: string }> = [
+    { name: "500 → unclassified，detail 带码与摘要", status: 500, body: { error: { message: "internal boom" } }, detailMustInclude: "500" },
+    { name: "200 但 status 不是 ok → unclassified", status: 200, body: { status: "degraded" }, detailMustInclude: "degraded" },
+    { name: "200 但非 JSON → unclassified（不把 HTML 错误页当健康）", status: 200, body: "<html>ok?</html>", detailMustInclude: "200" },
+    { name: "500 非 JSON → unclassified，detail 带码", status: 500, body: "<html>nope</html>", detailMustInclude: "500" },
+    { name: "402 + 额度词 → unclassified（额度分类已删）", status: 402, body: { error: { message: "insufficient_quota" } }, detailMustInclude: "402" },
+    { name: "404 → unclassified（missing 分类已删）", status: 404, body: { error: { message: "not here" } }, detailMustInclude: "404" },
+    { name: "429 → unclassified（throttled 分类已删）", status: 429, body: { error: { message: "slow down" } }, detailMustInclude: "429" },
+    { name: "201 + status:ok → unclassified（只有 200 算健康）", status: 201, body: { status: "ok" }, detailMustInclude: "201" },
+  ];
+  for (const item of cases) {
+    const feed = probeFetch(() => probeResponse(item.body, item.status));
+    const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["m1", "m2"], fetchImpl: feed.impl });
+    check(
+      item.name,
+      same(statusesOf(results), ["unclassified", "unclassified"]) &&
+        results.every((r) => r.httpStatus === item.status) &&
+        results.every((r) => typeof r.detail === "string" && r.detail.includes(item.detailMustInclude)) &&
+        feed.calls.length === 1 &&
+        feed.calls[0].url === "http://gw.example:6450/health",
+      JSON.stringify({ results: withoutLatency(results), calls: feed.calls }),
+    );
+  }
 }
 
 {
-  const prefix = '{"error":{"message":"';
-  const feed = probeFetch(() => probeResponse(`${prefix}${"y".repeat(6000)} quota exceeded"}` , 400));
-  const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["far"], fetchImpl: feed.impl });
-  check(
-    "几 MB 级错误体先截断再解析：上限外的额度词不参与分类，detail 逐字",
-    same(withoutLatency(results), [
-      { model: "far", status: "unclassified", httpStatus: 400, detail: `${prefix}${"y".repeat(399 - prefix.length)}…` },
-    ]),
-    JSON.stringify(withoutLatency(results)),
-  );
-}
-
-{
-  const feed = probeFetch(async (model) => {
-    if (model === "slow") throw Object.assign(new Error("aborted"), { name: "AbortError" });
-    if (model === "dead") {
-      throw Object.assign(new Error("fetch failed"), {
-        cause: { code: "ECONNREFUSED", message: "connect ECONNREFUSED 127.0.0.1:6450" },
-      });
-    }
-    if (model === "quota") return probeResponse({ error: { message: "insufficient_quota" } }, 402);
-    return probeResponse({});
-  });
-  const results = await probeModels({
-    gateway: PROBE_GATEWAY,
-    models: ["ok", "slow", "ok", "dead", "quota"],
-    fetchImpl: feed.impl,
-  });
-  check("模型去重、输出顺序与输入一致", same(results.map((r) => r.model), ["ok", "slow", "dead", "quota"]), JSON.stringify(results.map((r) => r.model)));
-  check(
-    "一条超时/连接失败不影响其它条，逐字结果",
-    same(withoutLatency(results), [
-      { model: "ok", status: "ok", httpStatus: 200 },
-      { model: "slow", status: "timeout", detail: "aborted" },
-      { model: "dead", status: "unreachable", detail: "fetch failed: connect ECONNREFUSED 127.0.0.1:6450" },
-      { model: "quota", status: "quota", httpStatus: 402, detail: "insufficient_quota" },
-    ]),
-    JSON.stringify(withoutLatency(results)),
-  );
-  check("去重后只发 4 个请求", feed.calls.length === 4, String(feed.calls.length));
-}
-
-{
-  const hang = (async (_input: unknown, init?: RequestInit) => {
-    const body: unknown = JSON.parse(String(init?.body ?? "{}"));
-    if ((body as Record<string, unknown>).model !== "hang") return probeResponse({});
-    return new Promise((_resolve, reject) => {
-      init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+  // 连接失败 → unreachable：只发一次，detail 带住底层原因，但绝不回显密钥。
+  const token = "sk-health-secret";
+  const impl = (async () => {
+    throw Object.assign(new Error("fetch failed"), {
+      cause: { code: "ECONNREFUSED", message: `connect ECONNREFUSED (key ${token})` },
     });
   }) as unknown as typeof fetch;
-  const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["hang", "fine"], timeoutMs: 15, fetchImpl: hang });
+  const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["m1", "m2"], apiKey: token, fetchImpl: impl });
   check(
-    "自己的超时计时器生效：挂住的模型 timeout，另一条照常 ok",
-    same(withoutLatency(results), [
-      { model: "hang", status: "timeout", detail: "timed out after 15ms" },
-      { model: "fine", status: "ok", httpStatus: 200 },
-    ]),
+    "连接失败 → unreachable（逐条一致），detail 带 ECONNREFUSED 且密钥被抹掉",
+    same(statusesOf(results), ["unreachable", "unreachable"]) &&
+      results.every((r) => r.detail?.includes("ECONNREFUSED") === true) &&
+      !JSON.stringify(results).includes(token),
     JSON.stringify(withoutLatency(results)),
   );
 }
 
 {
-  let inFlight = 0;
-  let peak = 0;
-  const impl = (async () => {
-    inFlight++;
-    peak = Math.max(peak, inFlight);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    inFlight--;
-    return probeResponse({});
-  }) as unknown as typeof fetch;
-  const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["a", "b", "c", "d", "e"], concurrency: 2, fetchImpl: impl });
-  check("并发上限：5 条模型、concurrency=2 时在途峰值恰好 2", peak === 2, String(peak));
-  check("并发下输出顺序仍与输入一致", same(results.map((r) => r.model), ["a", "b", "c", "d", "e"]), JSON.stringify(results.map((r) => r.model)));
+  // 错误体回显密钥（401 路径）：detail 里抹成 ***，排障输出不泄露。
+  const token = "sk-echo-me-4b7e";
+  const feed = probeFetch(() => probeResponse({ error: { message: `bad key ${token} accepted` } }, 401));
+  const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["m1"], apiKey: token, fetchImpl: feed.impl });
+  check(
+    "错误体回显密钥时抹成 ***（排障输出不泄露）",
+    same(withoutLatency(results), [{ model: "m1", status: "auth", httpStatus: 401, detail: "HTTP 401 bad key *** accepted" }]),
+    JSON.stringify(withoutLatency(results)),
+  );
 }
 
 {
+  // 超时：只打 /health 一次，挂住就按 timeout 收尾；逐条展示 timeout、detail 是超时文案。
+  const hang = (async (_input: string | URL | Request, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+    })) as unknown as typeof fetch;
+  const calls: string[] = [];
+  const counting = (async (input: string | URL | Request, init?: RequestInit) => {
+    calls.push(String(input));
+    return hang(input, init);
+  }) as unknown as typeof fetch;
+  const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["m1", "m2"], timeoutMs: 15, fetchImpl: counting });
+  check(
+    "自己的超时计时器生效：只发一次 /health，逐条 timeout，detail 逐字 timed out after 15ms",
+    same(calls, ["http://gw.example:6450/health"]) &&
+      same(withoutLatency(results), [
+        { model: "m1", status: "timeout", detail: "timed out after 15ms" },
+        { model: "m2", status: "timeout", detail: "timed out after 15ms" },
+      ]),
+    JSON.stringify({ results: withoutLatency(results), calls }),
+  );
+}
+
+{
+  // probePlan 是展示层报时长的依据：兜底规则不变（这部分与探几个模型无关，保留原逐字表）。
   const plans: Array<{ name: string; options: { concurrency?: number; timeoutMs?: number }; expected: unknown }> = [
     { name: "concurrency=0", options: { concurrency: 0 }, expected: { count: 3, timeoutMs: 15000, concurrency: 4, worstMs: 15000 } },
     { name: "concurrency=-1", options: { concurrency: -1 }, expected: { count: 3, timeoutMs: 15000, concurrency: 4, worstMs: 15000 } },
@@ -1726,45 +1870,29 @@ function withoutLatency(results: readonly ProbeResult[]): unknown[] {
 }
 
 {
-  let inFlight = 0;
-  let peak = 0;
-  const impl = (async () => {
-    inFlight++;
-    peak = Math.max(peak, inFlight);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    inFlight--;
-    return probeResponse({});
-  }) as unknown as typeof fetch;
-  const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["a", "b", "c"], concurrency: 0, fetchImpl: impl });
-  check(
-    "concurrency=0 钳到默认 4：三条全探完、在途峰值 3（不是 0 也不是 1）",
-    same(results.map((r) => r.model), ["a", "b", "c"]) && peak === 3,
-    JSON.stringify({ models: results.map((r) => r.model), peak }),
-  );
-}
-
-{
+  // timeoutMs 非法值钳回默认：20ms 的慢 /health 响应在只发一次的前提下仍是 ok。
   for (const value of [0, -1, NaN]) {
-    const impl = (async () => {
+    const feed = probeFetch(async () => {
       await new Promise((resolve) => setTimeout(resolve, 20));
-      return probeResponse({});
-    }) as unknown as typeof fetch;
-    const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["m"], timeoutMs: value, fetchImpl: impl });
+      return probeResponse({ status: "ok" });
+    });
+    const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["m1", "m2"], timeoutMs: value, fetchImpl: feed.impl });
     check(
-      `timeoutMs=${String(value)} 钳回默认 15000：20ms 的慢响应仍是 ok`,
-      same(withoutLatency(results), [{ model: "m", status: "ok", httpStatus: 200 }]),
-      JSON.stringify(withoutLatency(results)),
+      `timeoutMs=${String(value)} 钳回默认 15000：慢响应仍是 ok，且只发一次请求`,
+      same(statusesOf(results), ["ok", "ok"]) && feed.calls.length === 1,
+      JSON.stringify({ results: withoutLatency(results), calls: feed.calls.length }),
     );
   }
 }
 
 {
-  const feed = probeFetch(() => probeResponse({}));
+  // 预取消：一条请求都不发，逐条 cancelled。
+  const feed = probeFetch(() => probeResponse({ status: "ok" }));
   const controller = new AbortController();
   controller.abort();
   const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["a", "b"], signal: controller.signal, fetchImpl: feed.impl });
   check(
-    "预取消：一条请求都不发，逐字结果都是 cancelled",
+    "预取消：一次请求都不发，逐字结果都是 cancelled",
     same(withoutLatency(results), [
       { model: "a", status: "cancelled", detail: "cancelled by caller" },
       { model: "b", status: "cancelled", detail: "cancelled by caller" },
@@ -1774,12 +1902,15 @@ function withoutLatency(results: readonly ProbeResult[]): unknown[] {
 }
 
 {
+  // 中途取消：只发那一次 /health 就立刻 cancelled，不被迟到的成功响应洗成 ok；fetch 拿到的 signal 被 abort。
   const signals: AbortSignal[] = [];
+  const urls: string[] = [];
   let release: (() => void) | undefined;
   const hang = ((_input: unknown, init?: RequestInit) => {
+    urls.push(String(_input));
     signals.push(init?.signal as AbortSignal);
     return new Promise<Response>((resolve) => {
-      release = () => resolve(probeResponse({}));
+      release = () => resolve(probeResponse({ status: "ok" }));
     });
   }) as unknown as typeof fetch;
   const controller = new AbortController();
@@ -1788,27 +1919,18 @@ function withoutLatency(results: readonly ProbeResult[]): unknown[] {
   controller.abort();
   const results = await pending;
   check(
-    "中途取消：立刻 cancelled，不被迟到的成功响应洗成 ok，每条 fetch 都拿到 signal",
+    "中途取消：只发一次 /health 立刻 cancelled，不被迟到响应洗成 ok，fetch 拿到的 signal 已 abort",
     same(withoutLatency(results), [
       { model: "a", status: "cancelled", detail: "cancelled by caller" },
       { model: "b", status: "cancelled", detail: "cancelled by caller" },
-    ]) && signals.length === 2 && signals.every((signal) => signal.aborted),
-    JSON.stringify({ results: withoutLatency(results), signals: signals.length, aborted: signals.map((signal) => signal.aborted) }),
+    ]) &&
+      same(urls, ["http://gw.example:6450/health"]) &&
+      signals.length === 1 &&
+      signals.every((signal) => signal.aborted),
+    JSON.stringify({ results: withoutLatency(results), urls, aborted: signals.map((signal) => signal.aborted) }),
   );
   release?.();
 }
-
-{
-  const token = "sk-echo-me-4b7e";
-  const feed = probeFetch(() => probeResponse({ error: { message: `bad key ${token} accepted` } }, 401));
-  const results = await probeModels({ gateway: PROBE_GATEWAY, models: ["m1"], apiKey: token, fetchImpl: feed.impl });
-  check(
-    "错误体回显密钥时抹成 ***（排障输出不泄露）",
-    same(withoutLatency(results), [{ model: "m1", status: "auth", httpStatus: 401, detail: "bad key *** accepted" }]),
-    JSON.stringify(withoutLatency(results)),
-  );
-}
-
 // ── 会话头：core 只管归一化与「每格独立」 ────────────────────────────────
 //
 // 头名是插件自己的线路契约，不再是调用方传进来的参数：宿主只认识钩子的形状，不认识头名。
@@ -1979,13 +2101,16 @@ console.log("core 的归属规则（禁用词扫描）");
     "FACADE_GATEWAY",
     "opencode",
     "agentfacade",
-    "anthropic",
+    // 「anthropic」不在表里：Anthropic Messages 现在是 core 的协议词汇（protocol.ts 的协议标识），
+    // 不再是某个宿主独有、不许泄漏进来的词；agent 词汇（宿主字段名等）仍由其它条目守。
   ];
   // `capabilities` 开了一半口子：它是**网关报文**的键（capabilities.reasoning /
   // capabilities.tools），catalog.ts 必须读它；但它出现在别的 core 文件里、或以 `capabilities:` 的
   // key 位置出现，就说明 agent 的形状漏进了契约。下面那条 key 位置断言是这条口子的补偿。
   const PAYLOAD_ONLY = "capabilities";
-  const files = ["types.ts", "catalog.ts", "gateway.ts", "sync.ts", "gateway-config.ts", "auth.ts", "poll.ts", "probe.ts", "session-headers.ts"];
+  const baseFiles = ["types.ts", "catalog.ts", "gateway.ts", "sync.ts", "gateway-config.ts", "auth.ts", "poll.ts", "probe.ts", "session-headers.ts"];
+  // protocol.ts 是实现单新增的协议层：存在就一并扫（不存在时由协议节的导出失败红，不在这里先炸）。
+  const files = fs.existsSync(path.join(CORE_DIR, "protocol.ts")) ? [...baseFiles, "protocol.ts"] : baseFiles;
   // 「agentfacade」是工具链自己的目录名/项名：gateway-config.ts 里只许出现在 config.json 路径上，
   // auth.ts 整份文件管的就是 auth.json（路径、项名、报错文案全是它）。
   // session-headers.ts 里它又是插件自己的**线路契约**（agentfacade-session-id 等三个头名）——
@@ -2023,10 +2148,10 @@ console.log("core 的归属规则（禁用词扫描）");
   const sources: Record<string, string> = {};
   for (const file of files) sources[file] = fs.readFileSync(path.join(CORE_DIR, file), "utf8");
   const { hits, keyHits } = scanAgentVocabulary(sources);
-  check("core 的九个源文件里没有 agent 词汇", hits.length === 0, JSON.stringify(hits));
+  check("core 的源文件里没有 agent 词汇", hits.length === 0, JSON.stringify(hits));
   check("capabilities 只在读报文的位置，没变成我们自己的字段名", keyHits.length === 0, JSON.stringify(keyHits));
   check(
-    "扫描确实读到了九个源文件（不然上一行永远绿）",
+    "扫描确实读到了全部源文件（不然上一行永远绿）",
     files.every((file) => fs.existsSync(path.join(CORE_DIR, file))),
     JSON.stringify(files),
   );

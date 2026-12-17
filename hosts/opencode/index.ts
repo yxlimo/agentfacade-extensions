@@ -8,7 +8,8 @@ import { syncCatalog, type SyncDeps, type SyncState } from "../../core/sync.ts";
 import { resolveHostAuthKey } from "../../core/auth.ts";
 import { startCatalogPolling, type PollerTimers } from "../../core/poll.ts";
 import { API_KEY, PROVIDER_ID } from "./catalog.ts";
-import { DEFAULT_PACKAGE, toV2Payload, type OpencodeV2Payload } from "./v2.ts";
+import { packageForApi, toV2Payload, type OpencodeV2Payload } from "./v2.ts";
+import { resolveConfiguredApi } from "../../core/gateway-config.ts";
 import { DEFAULT_TIMEOUT_MS, NO_GATEWAY_HINT, resolveGateway } from "./gateway-config.ts";
 import { registerSessionHeaders } from "./session-headers.ts";
 
@@ -53,6 +54,13 @@ export async function refresh(
   signal?: AbortSignal,
 ): Promise<RefreshResult> {
   const warn = options.warn ?? ((message: string) => process.stderr.write(`${PREFIX} ${message}\n`));
+  // 协议包：宿主选项 options.pkg > config.json 的 "api" > 默认 responses 包。config.json 写错的值报错不降级
+  let pkg = options.pkg;
+  if (pkg === undefined) {
+    const configured = resolveConfiguredApi(options.home);
+    if (!configured.ok) return { ok: false, cancelled: false, error: configured.error };
+    pkg = packageForApi(configured.api);
+  }
   // 密钥：环境变量名是 opencode 的事实（OPENCODE_FACADE_API_KEY → FACADE_API_KEY），文件是全机一份、由 core 读写。
   // 坏文件只报告、降级成空密钥：密钥坏了不该连带模型同步一起停（core 的约定）。
   const { key: authKey } = resolveHostAuthKey({
@@ -71,7 +79,7 @@ export async function refresh(
         baseUrl: state.gateway,
         // 空串是「没有密钥」（网关 public 模式），不是「不支持」：用 === 判，不靠真值
         apiKey: authKey === "" ? API_KEY : authKey,
-        pkg: options.pkg ?? DEFAULT_PACKAGE,
+        pkg,
         displayName: options.displayName,
       }),
     ],

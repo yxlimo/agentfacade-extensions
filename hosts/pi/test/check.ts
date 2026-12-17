@@ -20,7 +20,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import facadeModels, { describe, refresh, type PiExtensionApi, type PluginOptions, type RefreshModels } from "../index.ts";
+import facadeModels, { describe, refresh, type PiExtensionApi, type PluginOptions, type PluginState, type RefreshModels } from "../index.ts";
 import {
   effectiveEfforts,
   levelMap,
@@ -43,9 +43,11 @@ import {
 } from "../session-headers.ts";
 import { startFakeUpstream, type CapturedRequest } from "./fake-upstream.ts";
 
-// 线上用例的对象：真的 pi-ai（1.5.2，与 pi 同版钉死）的 anthropic-messages 适配器。
-// 只走导出表（./api/*、./utils/*、根 ./ 的类型）；pi-ai 的 package.json 没在导出表里，不许 import。
-import { stream, streamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
+// 线上用例的对象：真的 pi-ai（与 pi 同版钉死）。默认走 openai-responses 真流；
+// 手动切 anthropic 的两条保留用例走 anthropic-messages 真流。不打桩 fetch，
+// 桩只能断言测试自己构造的东西，断言不了 pi-ai 实际发了什么。
+import { stream as streamResponses, streamSimple as streamSimpleResponses } from "@earendil-works/pi-ai/api/openai-responses";
+import { stream as streamAnthropic, streamSimple as streamSimpleAnthropic } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import type { Model } from "@earendil-works/pi-ai";
 const EXPECTED = EXPECTED_SNAPSHOT;
@@ -365,7 +367,7 @@ console.log("cost（网关「每百万 token、美元」→ pi 的四格）");
 console.log("");
 console.log("整份 provider 配置");
 
-const fromSpecs = SPECS.map(toPiModelEntry);
+const fromSpecs = SPECS.map((entry) => toPiModelEntry(entry));
 check("快照的输入面是 17 条 ModelSpec", fromSpecs.length === 17, String(fromSpecs.length));
 check(
   "provider 配置与 fixtures/expected.ts 手写快照逐字相同",
@@ -374,7 +376,7 @@ check(
 );
 check(
   "每条模型都带 cost 与 compat（缺任一项 pi 在第一个 SSE 事件上就抛）",
-  fromSpecs.every((m) => Object.hasOwn(m, "cost") && m.compat.forceAdaptiveThinking && m.compat.sendSessionAffinityHeaders),
+  fromSpecs.every((m) => Object.hasOwn(m, "cost") && same(m.compat, { sessionAffinityFormat: "openai" })),
   JSON.stringify(fromSpecs[0]),
 );
 
@@ -528,15 +530,14 @@ const gateway = await startFakeUpstream((req) =>
     pi.provider?.config.models.length === LISTED.data.length && LISTED.data.length === expected,
     `${pi.provider?.config.models.length} vs ${LISTED.data.length}`,
   );
-  check("baseUrl 是网关根地址（不带 /v1）", pi.provider?.config.baseUrl === gateway.url, String(pi.provider?.config.baseUrl));
-  check("方言是 anthropic-messages", pi.provider?.config.api === "anthropic-messages", String(pi.provider?.config.api));
+  check("baseUrl 是网关根拼 responses 后缀（不带根地址原样）", pi.provider?.config.baseUrl === `${gateway.url}/openai/v1`, String(pi.provider?.config.baseUrl));
+  check("方言默认是 openai-responses", pi.provider?.config.api === "openai-responses", String(pi.provider?.config.api));
   // provider 级不写 compat（pi 的扩展注册路径不读它），每条模型上必须有，否则网关
-  // 认不出会话（实测 502 MissingSessionID）
+  // 认不出会话（实测 502 MissingSessionID）；responses 形状只有 sessionAffinityFormat 一格。
   check(
-    "compat 两个标志在每条模型上",
+    "compat 在每条模型上逐字是 responses 形状（只有 sessionAffinityFormat: openai，没有旧的两个布尔键）",
     pi.provider!.config.models.every(
-      (m) =>
-        m.compat.forceAdaptiveThinking === true && m.compat.sendSessionAffinityHeaders === true,
+      (m) => same(m.compat, { sessionAffinityFormat: "openai" }),
     ),
     JSON.stringify(pi.provider!.config.models[0]?.compat),
   );
@@ -797,19 +798,26 @@ console.log("refreshModels 与 /facade-models");
 // ── state 的显示（未注册那一路） ────────────────────────────────────────
 
 {
-  const state = { gateway: "", from: "", models: [], lastRefresh: null, lastError: "boom", registered: false, apiKey: "" };
+  const state = { gateway: "", from: "", models: [], lastRefresh: null, lastError: "boom", registered: false, apiKey: "", api: "openai-responses" as const };
   const lines = describe(state).join("\n");
   check("未注册时 describe 说 NOT registered 并给下一步", lines.includes("NOT registered") && lines.includes("/agentfacade refresh"), lines);
 
-  const okState = { gateway: "http://gw.example:6450", from: "config file", models: [toPiModelEntry(spec({ id: "a" }))], lastRefresh: Date.now(), lastError: null, registered: true, apiKey: "" };
+  const okState = { gateway: "http://gw.example:6450", from: "config file", models: [toPiModelEntry(spec({ id: "a" }))], lastRefresh: Date.now(), lastError: null, registered: true, apiKey: "", api: "openai-responses" as const };
   check("已注册时 describe 报模型数与网关", describe(okState).join("\n").includes("1 registered"), describe(okState).join("\n"));
+  // describe 若显示协议/baseUrl，必须逐字是默认 responses 那一侧（实现单加显示时这条会跟着钉住）。
+  const described = describe(okState).join("\n");
+  check(
+    "已注册时 describe 不得还显示旧 anthropic 方言作默认（无协议行或显示 openai-responses 都可，显示 anthropic-messages 为默认则红）",
+    !described.includes("anthropic-messages") || described.includes("openai-responses"),
+    described,
+  );
 }
 
 // ── refresh() 在成功后会清掉上一次的错误 ────────────────────────────────
 
 {
   const live = await startFakeUpstream(() => ({ body: LISTED }));
-  const state = { gateway: "", from: "", models: [] as PiModelEntry[], lastRefresh: null as number | null, lastError: "old failure" as string | null, registered: false, apiKey: "" };
+  const state = { gateway: "", from: "", models: [] as PiModelEntry[], lastRefresh: null as number | null, lastError: "old failure" as string | null, registered: false, apiKey: "", api: "openai-responses" as const };
   const result = await refresh(state, { env: { PI_FACADE_GATEWAY: live.url }, home: tempHome() });
   check("refresh 成功后清掉 lastError", result.ok && state.lastError === null, JSON.stringify(state.lastError));
   check("refresh 成功后记下时间戳", state.lastRefresh !== null);
@@ -877,7 +885,7 @@ console.log("/agentfacade 与 /agentfacade connect");
   await pi.command!.handler(`connect ${live.url}`, { ui: { notify: (t: string) => seen.push(t) } });
   check(
     "connect 写入的文件就是刷新用的地址：立即补注册了 provider",
-    pi.provider?.name === "agentfacade" && pi.provider.config.baseUrl === live.url,
+    pi.provider?.name === "agentfacade" && pi.provider.config.baseUrl === `${live.url}/openai/v1` && pi.provider.config.api === "openai-responses",
     JSON.stringify({ provider: pi.provider?.name, baseUrl: pi.provider?.config.baseUrl }),
   );
   check("补注册后模型数等于 /v1/models 的 data 长度", pi.provider?.config.models.length === LISTED.data.length, String(pi.provider?.config.models.length));
@@ -1162,24 +1170,30 @@ function runMocked(env: Record<string, string>, home: string, fetchImpl: typeof 
   check("轮询失败：下一轮照样挂上", clock.scheduled.length === 1, String(clock.scheduled.length));
 }
 
-// ── /agentfacade probe：只接线，分类留给 core ─────────────────────────────
+// ── /agentfacade probe：只接线，分类留给 core（新口径只探网关 /health） ──────
 console.log("");
 console.log("/agentfacade probe（注入 fetch；表格逐字）");
 
 const PROBE_CATALOG = { data: [{ id: "coder-a" }, { id: "coder-b" }] };
-const PROBE_WARNING = "探活结果仅供参考，不是派单闸门：探活失败不等于用不了，成功也不保证这一次请求能成";
+// 新语义的免责文案：探活只回答「网关活着吗」，不回答「这个模型能不能用」。
+// 文案里必须保留「不代表某个模型此刻能不能用」这层意思：网关活着不保证派单能成。
+const PROBE_WARNING = "探活只探网关本身是否存活，不代表某个模型此刻能不能用：网关活着不保证派单能成，网关没答上也不等于模型不可用";
 
 function probeReply(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), { status, headers: { "content-type": "application/json" } });
 }
 
-/** 探活专用假 fetch：目录拉取走 fetchOptions.fetchImpl，这里只会收到 chat 请求 */
-function probeFeed(respond: (model: string) => Response | Promise<Response>) {
-  const calls: Array<{ url: string; headers: Record<string, string>; body: unknown }> = [];
+/** 探活专用假 fetch：记录每次请求的 url/method/headers/body；回答不按模型分发（请求里没有模型）。 */
+function probeFeed(respond: () => Response | Promise<Response>) {
+  const calls: Array<{ url: string; method: string; headers: Record<string, string>; body: unknown }> = [];
   const impl = (async (input: unknown, init?: RequestInit) => {
-    const body: unknown = JSON.parse(String(init?.body ?? "{}"));
-    calls.push({ url: String(input), headers: init?.headers as Record<string, string>, body });
-    return respond(String((body as Record<string, unknown>).model ?? ""));
+    calls.push({
+      url: String(input),
+      method: init?.method ?? "",
+      headers: (init?.headers ?? {}) as Record<string, string>,
+      body: init?.body ?? null,
+    });
+    return respond();
   }) as unknown as typeof fetch;
   return { impl, calls };
 }
@@ -1190,10 +1204,10 @@ function probeLines(text: string): string[] {
 }
 
 {
+  // 主钉子（渲染层）：不给参数探 state.models 时只发一次 GET /health（不是两条逐模型 POST），
+  // 表格两行同为网关健康状态 ok，末行是新免责文案。
   const catalog = authFetch(() => jsonResponse(PROBE_CATALOG));
-  const feed = probeFeed((model) =>
-    model === "coder-b" ? probeReply({ error: { message: "forbidden model" } }, 401) : probeReply({}),
-  );
+  const feed = probeFeed(() => probeReply({ status: "ok" }));
   const { pi, options } = runFactory({ PI_FACADE_GATEWAY: MOCK_GATEWAY }, tempHome(), {
     fetchOptions: { fetchImpl: catalog.fetchImpl },
     probe: { fetchImpl: feed.impl },
@@ -1202,25 +1216,29 @@ function probeLines(text: string): string[] {
   const seen: string[] = [];
   await pi.command!.handler("probe", { ui: { notify: (text: string) => seen.push(text) } });
 
-  check("不给参数时探 state.models 的 id（顺序逐字）", same(feed.calls.map((call) => (call.body as { model: string }).model), ["coder-a", "coder-b"]), JSON.stringify(feed.calls.map((call) => call.body)));
   check(
-    "探活表逐字：四列 + 失败原因 + 末尾提示",
+    "探活只发一次 GET <gw>/health：无 dialect、无 body、不逐模型（新口径主钉子）",
+    same(feed.calls, [{ url: `${MOCK_GATEWAY}/health`, method: "GET", headers: { accept: "application/json" }, body: null }]),
+    JSON.stringify(feed.calls),
+  );
+  check(
+    "探活表逐字：四列两行同为 ok + 失败原因无 + 末尾新免责文案",
     same(probeLines(seen.join("\n")), [
-      "探活 2 条模型，最坏约 15 秒",
+      "探活网关存活（展示 2 条模型），最坏约 15 秒",
       "模型 | 状态 | HTTP | 延迟",
       "coder-a | ok | 200 | Xms",
-      "coder-b | auth | 401 | Xms",
-      "coder-b: forbidden model",
+      "coder-b | ok | 200 | Xms",
       PROBE_WARNING,
     ]),
     JSON.stringify(probeLines(seen.join("\n"))),
   );
-  check("提示是最后一行，且逐字是那句「不是闸门」", probeLines(seen.join("\n")).at(-1) === PROBE_WARNING && PROBE_WARNING.includes("不是派单闸门"), seen.join("\n"));
+  check("提示是最后一行，且说明不代表某个模型此刻能不能用", probeLines(seen.join("\n")).at(-1) === PROBE_WARNING && PROBE_WARNING.includes("不代表某个模型此刻能不能用"), seen.join("\n"));
 }
 
 {
+  // 指定名字时展示清单变了，但网关仍只探一次；进度里的条数按去重后的清单算。
   const catalog = authFetch(() => jsonResponse(PROBE_CATALOG));
-  const feed = probeFeed(() => probeReply({}));
+  const feed = probeFeed(() => probeReply({ status: "ok" }));
   const { pi, options } = runFactory({ PI_FACADE_GATEWAY: MOCK_GATEWAY }, tempHome(), {
     fetchOptions: { fetchImpl: catalog.fetchImpl },
     probe: { fetchImpl: feed.impl },
@@ -1228,20 +1246,44 @@ function probeLines(text: string): string[] {
   await facadeModels(pi, options);
   const seen: string[] = [];
   await pi.command!.handler("probe coder-z coder-a coder-z", { ui: { notify: (text: string) => seen.push(text) } });
+  const lines = probeLines(seen.join("\n"));
   check(
-    "指定名字时只探这些（core 去重、保持首次出现顺序）",
-    same(feed.calls.map((call) => (call.body as { model: string }).model), ["coder-z", "coder-a"]),
-    JSON.stringify(feed.calls.map((call) => call.body)),
+    "指定名字只改展示清单：仍只发一次 /health，表格两行是去重后的 coder-z/coder-a",
+    feed.calls.length === 1 &&
+      feed.calls[0].url === `${MOCK_GATEWAY}/health` &&
+      same(lines.slice(2, 4), ["coder-z | ok | 200 | Xms", "coder-a | ok | 200 | Xms"]),
+    JSON.stringify({ calls: feed.calls, lines }),
   );
-  check("表格行数跟着结果走（两条 + 表头 + 提示）", probeLines(seen.join("\n")).length === 5, JSON.stringify(probeLines(seen.join("\n"))));
-  check("进度提示的模型数按去重后算（3 个名字只报 2 条）", probeLines(seen.join("\n"))[0] === "探活 2 条模型，最坏约 15 秒", JSON.stringify(probeLines(seen.join("\n"))[0]));
+  check("进度提示的模型数按去重后算（3 个名字只报 2 条）", lines[0] === "探活网关存活（展示 2 条模型），最坏约 15 秒", JSON.stringify(lines[0]));
 }
 
 {
+  // 网关 401 → 两行同为 auth（旧口径里 coder-b 单独 auth、coder-a ok 的逐模型分类已删）。
   const catalog = authFetch(() => jsonResponse(PROBE_CATALOG));
-  const feed = probeFeed((model) => {
-    if (model === "coder-a") throw Object.assign(new Error("aborted"), { name: "AbortError" });
-    return probeReply({});
+  const feed = probeFeed(() => probeReply({ error: { message: "invalid api key" } }, 401));
+  const { pi, options } = runFactory({ PI_FACADE_GATEWAY: MOCK_GATEWAY }, tempHome(), {
+    fetchOptions: { fetchImpl: catalog.fetchImpl },
+    probe: { fetchImpl: feed.impl },
+  });
+  await facadeModels(pi, options);
+  const seen: string[] = [];
+  await pi.command!.handler("probe", { ui: { notify: (text: string) => seen.push(text) } });
+  const lines = probeLines(seen.join("\n"));
+  check(
+    "网关 401 → 两条展示行一致 auth，detail 行逐条带原因，仍只发一次请求",
+    feed.calls.length === 1 &&
+      same(lines.slice(1, 4), ["模型 | 状态 | HTTP | 延迟", "coder-a | auth | 401 | Xms", "coder-b | auth | 401 | Xms"]) &&
+      lines.includes("coder-a: HTTP 401 invalid api key") &&
+      lines.includes("coder-b: HTTP 401 invalid api key"),
+    JSON.stringify(lines),
+  );
+}
+
+{
+  // 连接失败 → 两行一致 unreachable，且原因行带住底层信息。
+  const catalog = authFetch(() => jsonResponse(PROBE_CATALOG));
+  const feed = probeFeed(() => {
+    throw Object.assign(new Error("fetch failed"), { cause: { code: "ECONNREFUSED", message: "connect ECONNREFUSED" } });
   });
   const { pi, options } = runFactory({ PI_FACADE_GATEWAY: MOCK_GATEWAY }, tempHome(), {
     fetchOptions: { fetchImpl: catalog.fetchImpl },
@@ -1249,10 +1291,15 @@ function probeLines(text: string): string[] {
   });
   await facadeModels(pi, options);
   const seen: string[] = [];
-  await pi.command!.handler("probe coder-a coder-b", { ui: { notify: (text: string) => seen.push(text) } });
+  await pi.command!.handler("probe", { ui: { notify: (text: string) => seen.push(text) } });
   const lines = probeLines(seen.join("\n"));
-  check("一条模型超时不中断整张表", same(lines.slice(1, 4), ["模型 | 状态 | HTTP | 延迟", "coder-a | timeout | - | Xms", "coder-b | ok | 200 | Xms"]), JSON.stringify(lines));
-  check("失败行的原因也打印出来，提示仍在末尾", lines.includes("coder-a: aborted") && lines.at(-1) === PROBE_WARNING, JSON.stringify(lines));
+  check(
+    "网关不可达 → 两条展示行一致 unreachable，detail 带 ECONNREFUSED",
+    feed.calls.length === 1 &&
+      same(lines.slice(1, 4), ["模型 | 状态 | HTTP | 延迟", "coder-a | unreachable | - | Xms", "coder-b | unreachable | - | Xms"]) &&
+      lines.some((line) => line.includes("ECONNREFUSED")),
+    JSON.stringify(lines),
+  );
 }
 
 {
@@ -1266,14 +1313,14 @@ function probeLines(text: string): string[] {
   await facadeModels(pi, options);
   const seen: string[] = [];
   await pi.command!.handler("probe coder-a", { ui: { notify: (text: string) => seen.push(text) } });
-  check("探活请求带 Bearer <key>", feed.calls[0].headers.authorization === `Bearer ${token}`, JSON.stringify(feed.calls[0].headers));
+  check("探活请求带 Bearer <key>（且仍是那一次 /health）", feed.calls.length === 1 && feed.calls[0].url === `${MOCK_GATEWAY}/health` && feed.calls[0].headers.authorization === `Bearer ${token}`, JSON.stringify(feed.calls));
   check("错误体回显密钥时输出只出现 ***", !seen.join("\n").includes(token) && seen.join("\n").includes("bad key *** accepted"), seen.join("\n"));
 }
 
 {
-  // 目录拉到空清单 → 不注册；此时探活不该对着空清单发请求，只给下一步
+  // 目录拉到空清单 → 不注册；此时探活不该对着空清单发请求，只给下一步。
   const catalog = authFetch(() => jsonResponse({ data: [] }));
-  const feed = probeFeed(() => probeReply({}));
+  const feed = probeFeed(() => probeReply({ status: "ok" }));
   const { pi, options } = runFactory({ PI_FACADE_GATEWAY: MOCK_GATEWAY }, tempHome(), {
     fetchOptions: { fetchImpl: catalog.fetchImpl },
     probe: { fetchImpl: feed.impl },
@@ -1291,7 +1338,7 @@ function probeLines(text: string): string[] {
   let atFirstFetch: string[] = [];
   const feed = probeFeed(() => {
     atFirstFetch = [...seen];
-    return probeReply({});
+    return probeReply({ status: "ok" });
   });
   const { pi, options } = runFactory({ PI_FACADE_GATEWAY: MOCK_GATEWAY }, tempHome(), {
     fetchOptions: { fetchImpl: catalog.fetchImpl },
@@ -1299,14 +1346,14 @@ function probeLines(text: string): string[] {
   });
   await facadeModels(pi, options);
   await pi.command!.handler("probe coder-a", { ui: { notify: (text: string) => seen.push(text) } });
-  check("进度在第一个请求发出前就 notify：逐字", same(atFirstFetch, ["探活 1 条模型，最坏约 15 秒"]), JSON.stringify(atFirstFetch));
+  check("进度在第一个请求发出前就 notify：逐字", same(atFirstFetch, ["探活网关存活（展示 1 条模型），最坏约 15 秒"]), JSON.stringify(atFirstFetch));
   check("结果在进度之后 notify", seen.length === 2 && seen[1].includes("coder-a | ok"), JSON.stringify(seen));
 }
 
 {
   for (const mode of ["signal", "getSignal"] as const) {
     const catalog = authFetch(() => jsonResponse(PROBE_CATALOG));
-    const feed = probeFeed(() => probeReply({}));
+    const feed = probeFeed(() => probeReply({ status: "ok" }));
     const { pi, options } = runFactory({ PI_FACADE_GATEWAY: MOCK_GATEWAY }, tempHome(), {
       fetchOptions: { fetchImpl: catalog.fetchImpl },
       probe: { fetchImpl: feed.impl },
@@ -1324,7 +1371,7 @@ function probeLines(text: string): string[] {
       `ctx.${mode} 的取消信号透传到 core：不发请求，逐字输出 cancelled`,
       feed.calls.length === 0 &&
         same(probeLines(seen.join("\n")), [
-          "探活 1 条模型，最坏约 15 秒",
+          "探活网关存活（展示 1 条模型），最坏约 15 秒",
           "模型 | 状态 | HTTP | 延迟",
           "coder-a | cancelled | - | Xms",
           "coder-a: cancelled by caller",
@@ -1335,28 +1382,35 @@ function probeLines(text: string): string[] {
   }
 }
 
-// ── session-affinity 头：真的 pi-ai stream，打到线上为止 ────────────────
+// ── 真流：默认 responses（session 头 + prompt_cache_key + reasoning effort） ───
 //
 // 配置对象里的 compat 旗子不是证据：它只证明适配器把旗子写进了对象，不证明旗子到得了
-// 请求。这里起真的本地 node:http 假上游（复用 startFakeUpstream），用真的 pi-ai stream
-// 发一条消息 —— 不打桩 fetch，桩只能断言测试自己构造的东西，断言不了 pi-ai 实际发了什么。
-// 上游实现（pi-ai 1.5.2 dist/api/anthropic-messages.js）：sessionId 且
-// compat.sendSessionAffinityHeaders 时发 x-session-affinity: <sessionId>
-//（sessionAffinityFormat === "openrouter" 才是 x-session-id，本适配器不设）。
-// 假上游一律答 400：流以 error 事件收尾，用例不依赖任何模型输出，也不会 hang。
+// 请求。这里起真的本地 node:http 假上游（复用 startFakeUpstream），用真的 pi-ai stream/
+// streamSimple 打本地 —— 不打桩 fetch，桩只能断言测试自己构造的东西。
+// 假上游一律答 400：流以 error 事件收尾，用例不依赖任何模型输出，也不会 hang（这条打法保留）。
+//
+// 默认路径走 openai-responses：pi-ai dist/api/openai-responses.js 里，sessionId 存在且
+// compat.sessionAffinityFormat === "openai" 时发 session-id + x-client-request-id 两个头，
+// body 里带 prompt_cache_key=<sessionId>；reasoningEffort 经 thinkingLevelMap 映射后写进
+// body.reasoning.effort（没请求 reasoning 时只剩 off 档的 effort:none 或整段缺失）。
+// 手动切 anthropic 的两条保留用例仍走 anthropic-messages 真流：那条路径的
+// forceAdaptiveThinking / sendSessionAffinityHeaders 旗子不随默认协议切换而消失。
+// 二选一的理由写在这里：删掉 anthropic 真流等于放弃对「手动切协议时旗子真到头上」的钉子，
+// 而默认全改 anthropic 会让默认路径一条真流都没有，所以默认四条走 responses、
+// 手动两条保留 anthropic。
 
 console.log("");
-console.log("session-affinity 头（真的 pi-ai stream，本地假上游，不桩 fetch）");
+console.log("真流：默认 openai-responses（真的 pi-ai stream，本地假上游，不桩 fetch）");
 
 const AFFINITY_SESSION_ID = "sess-probe-123";
 
-/** provider 配置条目 → pi-ai 的 Model：api/baseUrl 取自 toProviderConfig 的产物，其余逐字来自条目 */
-function toAiModel(config: PiProviderConfig, entry: PiModelEntry): Model<"anthropic-messages"> {
+/** provider 配置条目 → pi-ai 的 Model：api/baseUrl 取自 toProviderConfig 的产物，其余逐字来自条目。
+ * compat 是联合形状；pi-ai 的 Model.compat 类型比 PiModelEntry.compat 宽，运行时原样透传即可。 */
+function toAiModel(config: PiProviderConfig, entry: PiModelEntry): Model<"openai-responses"> {
   return {
     id: entry.id,
     name: entry.name,
-    // PiProviderConfig.api 是 string；这条用例固定走 anthropic-messages 方言
-    api: config.api as "anthropic-messages",
+    api: config.api as "openai-responses",
     provider: config.name,
     baseUrl: config.baseUrl,
     input: entry.input,
@@ -1365,79 +1419,34 @@ function toAiModel(config: PiProviderConfig, entry: PiModelEntry): Model<"anthro
     thinkingLevelMap: entry.thinkingLevelMap,
     contextWindow: entry.contextWindow,
     maxTokens: entry.maxTokens,
-    compat: entry.compat,
-  };
+    compat: entry.compat as Model<"openai-responses">["compat"],
+  } as Model<"openai-responses">;
 }
 
-/** 走真的 stream 发一条消息，抓回假上游收到的请求头；400 让流立刻收尾 */
-async function captureChatRequestHeaders(entry: PiModelEntry): Promise<Record<string, string>> {
-  const fake = await startFakeUpstream(() => ({
-    status: 400,
-    body: { type: "error", error: { type: "invalid_request_error", message: "session-affinity probe 到此为止" } },
-  }));
-  try {
-    const config = toProviderConfig(fake.url, "public", [entry]);
-    const events = stream(
-      toAiModel(config, config.models[0]),
-      normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: Date.now() }] }),
-      { apiKey: "public", sessionId: AFFINITY_SESSION_ID },
-    );
-    for await (const event of events) {
-      if (event.type === "error" || event.type === "done") break;
-    }
-    // error/done 都在请求发完之后才来：这时假上游必然已经收到请求
-    if (fake.requests.length === 0) throw new Error("假上游没有收到任何请求");
-    return fake.requests[0].headers;
-  } finally {
-    await fake.close();
-  }
+/** 手动切协议入口：toProviderConfig 的第 4 个参数（签名以实现单交付为准） */
+function manualApiConfig(api: string, gateway: string, entries: PiModelEntry[]): PiProviderConfig {
+  return toProviderConfig(gateway, "public", entries, api);
 }
 
-{
-  const headers = await captureChatRequestHeaders(toPiModelEntry(spec({ id: "sess-affinity", displayName: "Sess Affinity" })));
-  check(
-    `compat.sendSessionAffinityHeaders=true → 真的请求头带 x-session-affinity: ${AFFINITY_SESSION_ID}（观察值: ${headers["x-session-affinity"] ?? "无"}）`,
-    headers["x-session-affinity"] === AFFINITY_SESSION_ID,
-    JSON.stringify(headers),
-  );
-}
-
-{
-  // 反向必须真跑（不是 skip）：只测正向的那天，别的头带上 session 字样，正向就为错的理由绿着
-  const entry = toPiModelEntry(spec({ id: "sess-off", displayName: "Sess Off" }));
-  const offHeaders = await captureChatRequestHeaders({ ...entry, compat: { ...entry.compat, sendSessionAffinityHeaders: false } });
-  check(
-    "compat.sendSessionAffinityHeaders=false → 请求头里没有任何 session/affinity 字样",
-    Object.entries(offHeaders).every(([name, value]) => !/session|affinity/i.test(name) && !/session|affinity/i.test(String(value))),
-    JSON.stringify(offHeaders),
-  );
-}
-
-console.log("");
-console.log("forceAdaptiveThinking（真的 streamSimple，假上游断言收到的请求体）");
-console.log("  这条旗子只在「走了 streamSimple 且请求了 reasoning」时才生效：thinking 换成 adaptive 形态，");
-console.log("  档位写进 output_config.effort。四条用例分别钉住生效、不生效、按档位映射、以及不额外开思考。");
-
-/** 走真实 streamSimple（pi 用的就是它），抓回假上游收到的整条请求：头与体都留着 */
-async function captureSimpleChatRequest(
+/** 走真的 stream/streamSimple 发一条消息，抓回假上游收到的整条请求：头与体都留着；400 让流立刻收尾 */
+async function captureResponsesRequest(
   entry: PiModelEntry,
-  reasoning?: "minimal" | "low" | "medium" | "high",
+  opts: { reasoning?: "minimal" | "low" | "medium" | "high"; useSimple?: boolean } = {},
 ): Promise<CapturedRequest> {
   const fake = await startFakeUpstream(() => ({
     status: 400,
-    body: { type: "error", error: { type: "invalid_request_error", message: "adaptive probe 到此为止" } },
+    body: { error: { message: "responses probe 到此为止" } },
   }));
   try {
     const config = toProviderConfig(fake.url, "public", [entry]);
-    const events = streamSimple(
-      toAiModel(config, config.models[0]),
-      normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: Date.now() }] }),
-      { apiKey: "public", sessionId: AFFINITY_SESSION_ID, reasoning },
-    );
+    const aiModel = toAiModel(config, config.models[0]);
+    const context = normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: Date.now() }] });
+    const events = opts.useSimple
+      ? streamSimpleResponses(aiModel, context, { apiKey: "public", sessionId: AFFINITY_SESSION_ID, reasoning: opts.reasoning })
+      : streamResponses(aiModel, context, { apiKey: "public", sessionId: AFFINITY_SESSION_ID });
     for await (const event of events) {
       if (event.type === "error" || event.type === "done") break;
     }
-    // error/done 都在请求发完之后才来：这时假上游必然已经收到请求
     const first = fake.last();
     if (!first) throw new Error("假上游没有收到任何请求");
     return first;
@@ -1446,58 +1455,193 @@ async function captureSimpleChatRequest(
   }
 }
 
-type AdaptiveBody = {
-  thinking?: { type?: string; budget_tokens?: number };
-  output_config?: { effort?: string };
+type ResponsesBody = {
+  model?: string;
+  prompt_cache_key?: string;
+  reasoning?: { effort?: string; summary?: string };
+  include?: string[];
 };
 
 {
-  const req = await captureSimpleChatRequest(toPiModelEntry(spec({ id: "adapt-on", displayName: "Adapt On" })), "high");
-  const body = req.json<AdaptiveBody>();
+  // 正向主钉子：默认配置的 compat.sessionAffinityFormat="openai" 必须让真流发出
+  // session-id + x-client-request-id 两个头，body 带 prompt_cache_key，且打到 /openai/v1/responses。
+  const req = await captureResponsesRequest(toPiModelEntry(spec({ id: "resp-sess", displayName: "Resp Sess" })));
+  const body = req.json<ResponsesBody>();
   check(
-    `forceAdaptiveThinking=true + reasoning=high → thinking.type=adaptive 且 output_config.effort=high（观察值: ${JSON.stringify(body?.thinking)} / ${JSON.stringify(body?.output_config)}）`,
-    body?.thinking?.type === "adaptive" && body?.output_config?.effort === "high",
-    req.body,
+    "responses 真流：请求打到 /openai/v1/responses（baseUrl 已经带 /openai/v1，不能再拼一遍）",
+    req.url.split("?")[0] === "/openai/v1/responses",
+    req.url,
+  );
+  check(
+    `responses 真流：session-id 与 x-client-request-id 头逐字等于 sessionId（观察值: ${req.headers["session-id"] ?? "无"} / ${req.headers["x-client-request-id"] ?? "无"}）`,
+    req.headers["session-id"] === AFFINITY_SESSION_ID && req.headers["x-client-request-id"] === AFFINITY_SESSION_ID,
+    JSON.stringify(req.headers),
+  );
+  check(
+    "responses 真流：body.prompt_cache_key 逐字等于 sessionId",
+    body?.prompt_cache_key === AFFINITY_SESSION_ID,
+    req.body.slice(0, 300),
   );
 }
 
 {
-  // 反向必须真跑：它同时证明「adaptive 不是因为我们什么都发 adaptive 才绿」
-  const on = toPiModelEntry(spec({ id: "adapt-off", displayName: "Adapt Off" }));
-  const req = await captureSimpleChatRequest(
-    { ...on, compat: { ...on.compat, forceAdaptiveThinking: false } },
-    "high",
+  // reasoning effort 必须来自请求并经 thinkingLevelMap 映射：spec 的档位是 off/low/high/max，
+  // reasoning=high 时 effort 逐字 high、include 带 reasoning.encrypted_content。写死 effort 的实现在这里红。
+  const req = await captureResponsesRequest(
+    toPiModelEntry(spec({ id: "resp-reason", displayName: "Resp Reason", efforts: ["off", "low", "high", "max"] })),
+    { useSimple: true, reasoning: "high" },
   );
-  const body = req.json<AdaptiveBody>();
+  const body = req.json<ResponsesBody>();
   check(
-    `forceAdaptiveThinking=false + reasoning=high → thinking.type=enabled（预算制）且没有 output_config（观察值: ${JSON.stringify(body?.thinking)}）`,
-    body?.thinking?.type === "enabled" && body?.output_config === undefined,
-    req.body,
+    `responses 真流 + reasoning=high → body.reasoning.effort=high 且 include 带 reasoning.encrypted_content（观察值: ${JSON.stringify(body?.reasoning)} / ${JSON.stringify(body?.include)}）`,
+    body?.reasoning?.effort === "high" && same(body?.include, ["reasoning.encrypted_content"]),
+    req.body.slice(0, 300),
   );
 }
 
 {
-  // 档位必须来自 reasoning：把 effort 写死成 high 的实现会在这里红
-  const req = await captureSimpleChatRequest(toPiModelEntry(spec({ id: "adapt-low", displayName: "Adapt Low" })), "low");
-  const body = req.json<AdaptiveBody>();
+  // 档位必须跟请求走：reasoning=low 时 effort 逐字 low（不是写死的 high）。
+  const req = await captureResponsesRequest(
+    toPiModelEntry(spec({ id: "resp-low", displayName: "Resp Low", efforts: ["off", "low", "high", "max"] })),
+    { useSimple: true, reasoning: "low" },
+  );
+  const body = req.json<ResponsesBody>();
   check(
-    `forceAdaptiveThinking=true + reasoning=low → output_config.effort=low（观察值: ${JSON.stringify(body?.output_config)}）`,
-    body?.output_config?.effort === "low",
-    req.body,
+    `responses 真流 + reasoning=low → body.reasoning.effort=low（观察值: ${JSON.stringify(body?.reasoning)}）`,
+    body?.reasoning?.effort === "low",
+    req.body.slice(0, 300),
   );
 }
 
 {
-  // 旗子不能自己开思考：没请求 reasoning 时必须还是 disabled
-  const req = await captureSimpleChatRequest(toPiModelEntry(spec({ id: "adapt-none", displayName: "Adapt None" })));
-  const body = req.json<AdaptiveBody>();
+  // 不请求 reasoning 时适配器不许自作主张开思考：body.reasoning 要么没有 effort=high 这类正值。
+  // pi-ai 的行为：model.reasoning 为 true 且没给 reasoningEffort 时发 reasoning={effort: thinkingLevelMap.off ?? "none"}；
+  // 本条 spec 的 thinkingLevelMap.off 是 "off"，所以期望 effort 逐字 "off"，且没有 include。
+  const req = await captureResponsesRequest(
+    toPiModelEntry(spec({ id: "resp-none", displayName: "Resp None", efforts: ["off", "low", "high", "max"] })),
+    { useSimple: true },
+  );
+  const body = req.json<ResponsesBody>();
   check(
-    `forceAdaptiveThinking=true 但不请求 reasoning → 既不是 adaptive 也没有 output_config（观察值: thinking=${JSON.stringify(body?.thinking)}, output_config=${JSON.stringify(body?.output_config)}）`,
-    body?.thinking?.type !== "adaptive" && body?.output_config === undefined,
-    req.body,
+    `responses 真流不请求 reasoning → 不开正 effort：effort 逐字 off 且无 include（观察值: ${JSON.stringify(body?.reasoning)} / ${JSON.stringify(body?.include)}）`,
+    body?.reasoning?.effort === "off" && body?.include === undefined,
+    req.body.slice(0, 300),
   );
 }
+
 console.log("");
+console.log("手动切 anthropic-messages 真流（旗子保留，这是它还存在的理由）");
+
+/** 手动 anthropic 配置的条目 → pi-ai Model：api/baseUrl 必须切到 anthropic 那一侧。 */
+function anthropicAiModel(config: PiProviderConfig, entry: PiModelEntry): Model<"anthropic-messages"> {
+  return {
+    id: entry.id,
+    name: entry.name,
+    api: "anthropic-messages",
+    provider: config.name,
+    baseUrl: config.baseUrl,
+    input: entry.input,
+    cost: entry.cost,
+    reasoning: entry.reasoning,
+    thinkingLevelMap: entry.thinkingLevelMap,
+    contextWindow: entry.contextWindow,
+    maxTokens: entry.maxTokens,
+    compat: entry.compat as Model<"anthropic-messages">["compat"],
+  } as Model<"anthropic-messages">;
+}
+
+/** 走真的 anthropic streamSimple，抓回整条请求（头与体）。compat 用手动 anthropic 形状原样放进条目。 */
+async function captureAnthropicRequest(
+  entry: PiModelEntry,
+  reasoning?: "minimal" | "low" | "medium" | "high",
+): Promise<CapturedRequest> {
+  const fake = await startFakeUpstream(() => ({
+    status: 400,
+    body: { type: "error", error: { type: "invalid_request_error", message: "anthropic probe 到此为止" } },
+  }));
+  try {
+    const config = toProviderConfig(fake.url, "public", [entry], "anthropic-messages");
+    const events = streamSimpleAnthropic(
+      anthropicAiModel(config, config.models[0]),
+      normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: Date.now() }] }),
+      { apiKey: "public", sessionId: AFFINITY_SESSION_ID, reasoning },
+    );
+    for await (const event of events) {
+      if (event.type === "error" || event.type === "done") break;
+    }
+    const first = fake.last();
+    if (!first) throw new Error("假上游没有收到任何请求");
+    return first;
+  } finally {
+    await fake.close();
+  }
+}
+
+const ANTHROPIC_COMPAT = { forceAdaptiveThinking: true, sendSessionAffinityHeaders: true };
+
+{
+  // 手动 anthropic 时 compat 保留两键、baseUrl 走根、api 是 anthropic-messages——
+  // 这条钉的是「默认一切换不能把手动路径的形状也洗掉」。
+  const entry = { ...toPiModelEntry(spec({ id: "manual-anth", displayName: "Manual Anth" })), compat: ANTHROPIC_COMPAT };
+  const req = await captureAnthropicRequest(entry, "high");
+  const body = req.json<{ thinking?: { type?: string }; output_config?: { effort?: string } }>();
+  check(
+    "手动 anthropic 真流：路径是 /anthropic/v1/messages（baseUrl=<gw>/anthropic，Anthropic SDK 自己拼 /v1/messages）",
+    req.url.split("?")[0] === "/anthropic/v1/messages",
+    req.url,
+  );
+  check(
+    "手动 anthropic 真流：forceAdaptiveThinking=true + reasoning=high → thinking.type=adaptive 且 output_config.effort=high",
+    body?.thinking?.type === "adaptive" && body?.output_config?.effort === "high",
+    req.body.slice(0, 300),
+  );
+  check(
+    "手动 anthropic 真流：x-session-affinity 头逐字等于 sessionId",
+    req.headers["x-session-affinity"] === AFFINITY_SESSION_ID,
+    JSON.stringify(req.headers),
+  );
+}
+
+{
+  // 反向必须真跑：关掉 sendSessionAffinityHeaders 后头里不应再出现 session 字样。
+  const entry = {
+    ...toPiModelEntry(spec({ id: "manual-anth-off", displayName: "Manual Anth Off" })),
+    compat: { forceAdaptiveThinking: true, sendSessionAffinityHeaders: false },
+  };
+  const req = await captureAnthropicRequest(entry);
+  check(
+    "手动 anthropic 真流：sendSessionAffinityHeaders=false → 请求头里没有任何 session/affinity 字样",
+    Object.entries(req.headers).every(([name, value]) => !/session|affinity/i.test(name) && !/session|affinity/i.test(String(value))),
+    JSON.stringify(req.headers),
+  );
+}
+
+console.log("");
+console.log("手动切协议入口（toProviderConfig 第 4 个 api 参数；PluginOptions.api / config.json api 走同一条解析）");
+
+{
+  const entries = [toPiModelEntry(spec({ id: "m1" }), "anthropic-messages")];
+  const anthropic = manualApiConfig("anthropic-messages", "http://gw.example:6450", entries);
+  check(
+    "手动切 anthropic-messages：api/baseUrl/compat 逐字（baseUrl=<gw>/anthropic，Anthropic SDK 自己拼 /v1/messages）",
+    anthropic.api === "anthropic-messages" &&
+      anthropic.baseUrl === "http://gw.example:6450/anthropic" &&
+      same(anthropic.models[0]?.compat, { forceAdaptiveThinking: true, sendSessionAffinityHeaders: true }),
+    JSON.stringify({ api: anthropic.api, baseUrl: anthropic.baseUrl, compat: anthropic.models[0]?.compat }),
+  );
+  const completions = manualApiConfig(
+    "openai-completions",
+    "http://gw.example:6450",
+    [toPiModelEntry(spec({ id: "m1" }), "openai-completions")],
+  );
+  check(
+    "手动切 openai-completions：api/baseUrl/compat 逐字（/openai/v1 + sendSessionAffinityHeaders:true）",
+    completions.api === "openai-completions" &&
+      completions.baseUrl === "http://gw.example:6450/openai/v1" &&
+      same(completions.models[0]?.compat, { sendSessionAffinityHeaders: true }),
+    JSON.stringify({ api: completions.api, baseUrl: completions.baseUrl, compat: completions.models[0]?.compat }),
+  );
+}
 // ── 子代理会话头：pi 钩子 + 父会话首行 ─────────────────────────────────
 //
 // 这里的父会话是临时文件，钩子由真正的工厂注册；只读本地文件，不碰用户会话目录。
@@ -1735,6 +1879,53 @@ function sendHeaders(ctx: HookContextLike, initial: Record<string, string>): Rec
 		}),
 		JSON.stringify(headers),
 	);
+}
+
+// ── 手动切协议：config.json 的 "api" / PluginOptions.api ─────────────────────
+console.log("");
+console.log("协议解析（config.json api → state.api → provider 配置）");
+
+{
+  const seedConfig = (home: string, body: unknown): void => {
+    fs.mkdirSync(path.join(home, ".config", "agentfacade"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".config", "agentfacade", "config.json"), JSON.stringify(body));
+  };
+  const live = await startFakeUpstream(() => ({ body: LISTED }));
+  try {
+    const home = tempHome();
+    seedConfig(home, { api: "anthropic-messages" });
+    const state: PluginState = { gateway: "", from: "", models: [], lastRefresh: null, lastError: null, registered: false, apiKey: "", api: "openai-responses" };
+    const result = await refresh(state, { env: { PI_FACADE_GATEWAY: live.url }, home });
+    const config = toProviderConfig(state.gateway, "public", state.models, state.api);
+    check(
+      "config.json api=anthropic-messages → state.api 切换、baseUrl 到 /anthropic（SDK 自己拼 /v1/messages）",
+      result.ok && state.api === "anthropic-messages" && config.api === "anthropic-messages" && config.baseUrl === `${live.url}/anthropic`,
+      JSON.stringify({ result, api: state.api, config }),
+    );
+
+    const override = tempHome();
+    seedConfig(override, { api: "anthropic-messages" });
+    const state2: PluginState = { gateway: "", from: "", models: [], lastRefresh: null, lastError: null, registered: false, apiKey: "", api: "openai-responses" };
+    const r2 = await refresh(state2, { env: { PI_FACADE_GATEWAY: live.url }, home: override, api: "openai-completions" });
+    check("PluginOptions.api 赢过 config.json 的 api", r2.ok && state2.api === "openai-completions", JSON.stringify({ r2, api: state2.api }));
+
+    const badHome = tempHome();
+    seedConfig(badHome, { api: "carrier-pigeon" });
+    let calls = 0;
+    const counting = (async () => {
+      calls++;
+      return jsonResponse(LISTED);
+    }) as unknown as typeof fetch;
+    const badState: PluginState = { gateway: "", from: "", models: [], lastRefresh: null, lastError: null, registered: false, apiKey: "", api: "openai-responses" };
+    const bad = await refresh(badState, { env: { PI_FACADE_GATEWAY: live.url }, home: badHome, fetchOptions: { fetchImpl: counting } });
+    check(
+      "config.json api 写错 → refresh 整轮报错点名 api，不发目录请求、不改上次协议",
+      !bad.ok && bad.error.includes("api") && calls === 0 && badState.api === "openai-responses",
+      JSON.stringify({ bad, calls, api: badState.api }),
+    );
+  } finally {
+    await live.close();
+  }
 }
 
 console.log(fail === 0 ? `全部通过（${pass} 条）` : `${fail} 条失败，${pass} 条通过`);

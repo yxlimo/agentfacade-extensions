@@ -77,28 +77,33 @@ DeepSeek Harness 写进它配置的只有环境变量名（`apiKeyEnv`），密�
 
 ### 探活（pi，仅供参考）
 
-```text
-/agentfacade probe                  # 探当前已注册的模型
-/agentfacade probe coder-a coder-b  # 只探指定的模型
-```
+探活只探网关本身是否存活，不逐个模型发请求：
 
+```text
+/agentfacade probe                  # 只问网关一次（列当前已注册的模型清单）
+/agentfacade probe coder-a coder-b  # 列指定的模型名清单（判定仍是那一次）
+```
 
 | 状态 | 含义与下一步 |
 | --- | --- |
-| `ok` | 这条能用 |
+| `ok` | 网关活着（`/health` 回 200 且 `status: "ok"`） |
 | `auth` | 401/403，查密钥或权限 |
-| `quota` | 402 就是额度不足（不看错误体）；502 等状态的错误体带额度词也算——额度耗尽该充值/换号、重试无用，所以优先于上游判定；换账号或充值 |
-| `missing` | 404，模型 id 不对，改 id |
-| `throttled` | 429，限流，等一会再来 |
-| `upstream` | 502 包着上游 400/403（错误体没有额度词），看详情里的上游原文 |
 | `timeout` / `unreachable` | 超时 / 连不上，重试或查网关地址 |
-| `cancelled` | 命令被取消，不是模型的错 |
-| `unclassified` | 认不出，读详情原文 |
+| `cancelled` | 命令被取消，不是网关的错 |
+| `unclassified` | 非 200 / 非 JSON / `status` 不是 `ok`，读详情原文（含 HTTP 码与截断摘要） |
 
-逐个发一条最小 chat 请求，按「模型 / 状态 / HTTP 码 / 延迟」列出来；额度、鉴权、上游包装错误等有单独状态。
-命令一发出就先报「探活 N 条模型，最坏约 M 秒」，再发请求；pi 若给得出取消信号，探活会跟着中断。
+命令一发出就先报进度，再发那一次请求；pi 若给得出取消信号，探活会跟着中断。
 
-**探活结果仅供参考，不是派单闸门：探活失败不等于用不了，成功也不保证这一次请求能成。** 例如上游 400/403 被网关包成 502 时，真实请求照样可能可用。
+**探活只探网关本身是否存活，不代表某个模型此刻能不能用：网关活着不保证派单能成，网关没答上也不等于模型不可用。**
+
+### 手动切换出站协议
+
+三宿主默认走 responses（`openai-responses`，base `<网关>/openai/v1`）。要切别的协议，任选其一（前面优先）：
+
+- 各宿主自己的配置面：pi 的 `PluginOptions.api`、opencode 的 `options.pkg`（协议包，如 `@opencode/ai/providers/anthropic`）、dsh 的插件配置 `api`。
+- `~/.config/agentfacade/config.json` 顶层的 `"api"` 字段：`"openai-responses"`（默认）、`"openai-completions"`、`"anthropic-messages"`。写错的值会直接报错，不会悄悄退回默认。
+
+旧版网关的 `GET /v1/models?dialect=openai` 目录口径不变，与出站协议无关。
 
 ### 模型清单自动同步
 

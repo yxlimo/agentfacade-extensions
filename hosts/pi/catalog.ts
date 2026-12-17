@@ -3,6 +3,10 @@
 // 有几处看着像 bug，但**不许顺手改**，理由见 docs/design.md 的 pi 一节。
 
 import type { ModelSpec } from "../../core/types.ts";
+import { apiSdkBaseUrl, DEFAULT_FACADE_API, type FacadeApi } from "../../core/protocol.ts";
+
+/** pi 的默认协议 = core 的默认协议（responses）。手动覆盖走 PluginOptions.api 或 config.json 的 "api"，不在这份常量里另立一套 */
+export const DEFAULT_PI_API = DEFAULT_FACADE_API;
 /** 从浅到深；顺序即强弱，字母序会把 high 排到 low 前面 */
 export const PI_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
@@ -12,7 +16,24 @@ export type PiLevel = (typeof PI_LEVELS)[number];
 const FULL_EFFORTS = ["low", "medium", "high", "max"];
 
 /** 每条模型都要带：pi 不替扩展注册的 provider 补 compat，扩展注册路径也不读 provider 级那份 */
-const COMPAT = { forceAdaptiveThinking: true, sendSessionAffinityHeaders: true };
+/**
+ * compat 按协议分开（pi-ai 1.5.2 dist/providers/compat-schema.d.ts）：
+ *  - responses：没有 sendSessionAffinityHeaders，也没有 forceAdaptiveThinking；会话亲和走 session-id 头（sessionAffinityFormat:"openai"）+ 请求体 prompt_cache_key，格式必须显式（缺省由 provider/openrouter.ai 检测）。
+ *  - anthropic-messages：保留 forceAdaptiveThinking + sendSessionAffinityHeaders（x-session-affinity 头靠它发），见 docs/design.md。
+ *  - openai-completions：保留 sendSessionAffinityHeaders=true（pi-ai completions 内部据此发 x-session-affinity 头）。
+ */
+function compatForApi(api: string): PiModelEntry["compat"] {
+  switch (api) {
+    case "openai-responses":
+      return { sessionAffinityFormat: "openai" };
+    case "openai-completions":
+      return { sendSessionAffinityHeaders: true };
+    case "anthropic-messages":
+      return { forceAdaptiveThinking: true, sendSessionAffinityHeaders: true };
+    default:
+      return { forceAdaptiveThinking: true, sendSessionAffinityHeaders: true };
+  }
+}
 
 /**
  * 网关价 → pi 四格。没报价退回全 0（pi 没有「未知价格」这个状态），写缓存价恒为 0，四格必须齐。
@@ -38,7 +59,7 @@ export interface PiModelEntry {
   thinkingLevelMap: Record<PiLevel, string | null>;
   /** 每条模型都得自带 cost 与 compat：扩展注册路径不下发 provider 级那份 —— docs/design.md 的 pi 一节 */
   cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
-  compat: { forceAdaptiveThinking: boolean; sendSessionAffinityHeaders: boolean };
+  compat: { forceAdaptiveThinking?: boolean; sendSessionAffinityHeaders?: boolean; sessionAffinityFormat?: "openai" | "openai-nosession" | "openrouter" };
 }
 
 /** pi 的 provider 配置（legacy 形式；refreshModels 由 index.ts 加） */
@@ -48,7 +69,7 @@ export interface PiProviderConfig {
   api: string;
   apiKey: string;
   /** 扩展注册路径不读它，只有 models.json 那一路需要 */
-  compat?: { forceAdaptiveThinking: boolean; sendSessionAffinityHeaders: boolean };
+  compat?: { forceAdaptiveThinking?: boolean; sendSessionAffinityHeaders?: boolean; sessionAffinityFormat?: "openai" | "openai-nosession" | "openrouter" };
   models: PiModelEntry[];
 }
 
@@ -134,7 +155,7 @@ export function effectiveEfforts(efforts: readonly string[] | null, reasoning: b
 }
 
 /** thinkingLevelMap 在这里生成，不在 core：阶梯与「往下取」都是 pi 的策略 */
-export function toPiModelEntry(spec: ModelSpec): PiModelEntry {
+export function toPiModelEntry(spec: ModelSpec, api: string = DEFAULT_PI_API): PiModelEntry {
   return {
     id: spec.id,
     name: spec.displayName,
@@ -144,17 +165,17 @@ export function toPiModelEntry(spec: ModelSpec): PiModelEntry {
     maxTokens: spec.maxOutputTokens,
     thinkingLevelMap: levelMap(effectiveEfforts(spec.efforts, spec.reasoning)),
     cost: costFor(spec.cost),
-    compat: { ...COMPAT },
+    compat: compatForApi(api),
   };
 }
 
 
-/** baseUrl 是**根地址**（不带 /v1）：pi 走 Anthropic 方言，自己拼 /v1/messages */
-export function toProviderConfig(gateway: string, apiKey: string, models: readonly PiModelEntry[]): PiProviderConfig {
+/** baseUrl 是 SDK 根（responses/completions 是 <gw>/openai/v1，anthropic 是 <gw>/anthropic —— pi-ai 的 Anthropic SDK 自己拼 /v1/messages，不能把 /v1 带进 baseUrl） */
+export function toProviderConfig(gateway: string, apiKey: string, models: readonly PiModelEntry[], api: string = DEFAULT_PI_API): PiProviderConfig {
   return {
     name: "AgentFacade (main route)",
-    baseUrl: gateway,
-    api: "anthropic-messages",
+    baseUrl: apiSdkBaseUrl(gateway, api as FacadeApi),
+    api,
     apiKey,
     // 不写 provider 级 compat：扩展注册路径不读它，每条模型上那份才生效
     models: [...models],

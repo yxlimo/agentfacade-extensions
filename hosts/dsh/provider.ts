@@ -3,16 +3,17 @@
 // 其余地方薄，因为归一化与缺省值在 core。细节见 docs/design.md 的 DeepSeek Harness 一节。
 
 import type { ModelSpec } from "../../core/types.ts";
+import { apiSdkBaseUrl, DEFAULT_FACADE_API, FACADE_APIS, type FacadeApi } from "../../core/protocol.ts";
 
-/** llm-pi-ai 认得的上游协议：`supportedProtocols` 校验用它，也用它挡掉写错的方言 */
-export const SUPPORTED_APIS = ["openai-completions", "anthropic-messages"] as const;
-export type DshApi = (typeof SUPPORTED_APIS)[number];
+/** llm-pi-ai 认得的上游协议：`supportedProtocols` 校验用它，也用它挡掉写错的方言（表在 core 的协议层，不在这边另抄一份） */
+export const SUPPORTED_APIS: readonly FacadeApi[] = FACADE_APIS;
+export type DshApi = FacadeApi;
 
 /**
- * 默认方言是 openai-completions，**不是** pi 那边的 anthropic-messages：anthropic 路径的 thinking
+ * 默认协议 = core 的默认协议（openai-responses，与 pi 一致）：anthropic 路径的 thinking
  * 块 `signature` 是空串（多轮回放有风险），openai 路径推理走 `reasoning_content`。见 docs/design.md。
  */
-export const DEFAULT_API: DshApi = "openai-completions";
+export const DEFAULT_API: DshApi = DEFAULT_FACADE_API;
 
 /** provider 的展示名。用户可能已有自己的路由名，配置可覆盖 */
 export const DEFAULT_DISPLAY_NAME = "AgentFacade (main route)";
@@ -65,7 +66,7 @@ export interface PiAiProviderProfile {
 }
 
 export interface ProviderOptions {
-  /** 网关根地址，**不带 /v1**（拼不拼 /v1 由方言决定，见 endpointFor） */
+  /** 网关根地址（后缀由协议决定，见 endpointFor）；google-generative-ai 不在本轮支持范围 */
   baseUrl: string;
   /** 上游协议；测试里换 anthropic-messages 用 */
   api: DshApi | string;
@@ -73,10 +74,9 @@ export interface ProviderOptions {
   displayName?: string;
 }
 
-/** 口径跟方言变：openai-completions 带 `/v1`，anthropic-messages 到路由根（适配器自己拼 /v1/messages） */
+/** 口径跟协议变（与 core 同源）：responses/chat-completions 走 /openai/v1，anthropic-messages 走 /anthropic（pi-ai 的 Anthropic SDK 自己拼 /v1/messages）。google 不在本插件支持范围，validate 会拒 */
 export function endpointFor(baseUrl: string, api: string): string {
-  const root = baseUrl.trim().replace(/\/+$/, "");
-  return api === "openai-completions" ? `${root}/v1` : root;
+  return apiSdkBaseUrl(baseUrl, api as FacadeApi);
 }
 
 /** 一条 ModelSpec → llm-pi-ai 的一条模型。归一化在 core，这里换字段名 + 收敛档位 */

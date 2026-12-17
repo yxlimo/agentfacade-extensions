@@ -8,8 +8,7 @@ import type { PluginOptions, PluginState } from "./index.ts";
 
 /** 末尾那句必须一直在：探活是参考，不是派单闸门 */
 export const PROBE_DISCLAIMER =
-  "探活结果仅供参考，不是派单闸门：探活失败不等于用不了，成功也不保证这一次请求能成";
-
+  "探活只探网关本身是否存活，不代表某个模型此刻能不能用：网关活着不保证派单能成，网关没答上也不等于模型不可用";
 /** 表 + 失败原因 + 提示，整段逐字可断言；延迟是实测值，断言时按 /\d+ms/ 归一 */
 export function renderProbe(results: readonly ProbeResult[]): string[] {
   const lines = ["模型 | 状态 | HTTP | 延迟"];
@@ -58,7 +57,7 @@ export async function runProbe(
   if ("error" in chosen) return [chosen.error];
   const plan = probePlan(models.length, options.probe);
   // 先报进度再 await：默认全量探活最坏几十秒，事后才 notify 等于让用户对着空白等待
-  invocation.notify?.(`探活 ${plan.count} 条模型，最坏约 ${Math.ceil(plan.worstMs / 1000)} 秒`);
+  invocation.notify?.(`探活网关存活（展示 ${plan.count} 条模型），最坏约 ${Math.ceil(plan.worstMs / 1000)} 秒`);
   const results = await probeModels({
     gateway: chosen.gateway,
     ...(chosen.apiKey === undefined ? {} : { apiKey: chosen.apiKey }),

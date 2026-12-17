@@ -64,12 +64,21 @@ interface ModelSpec {
 - `cost` 三个键各自独立：只报输出价时输入那侧不出现。补 0 会把「没说」变成「免费」。
 - 缺省值 `contextWindow: 200000`、`maxOutputTokens: 4096` 在 core，因为那是**网关**的约定，各 agent 应给出同样的窗口。
 
-## 报文方言：锁定 openai
+## 报文方言与出站协议：目录锁 openai，模型请求默认 responses
 
-网关同一份目录有不止一种渲染，由 `?dialect=` 或请求头决定，**默认值在网关那边**。core 在 URL 上显式写 `?dialect=openai`，不依赖网关默认值：默认值一改，解析的字段名整体错位，而且不报错、只静默拿到一堆缺省值。
+网关同一份目录有不止一种渲染，由 `?dialect=` 或请求头决定，**默认值在网关那边**。core 在 URL 上显式写 `?dialect=openai`，不依赖网关默认值：默认值一改，解析的字段名整体错位，而且不报错、只静默拿到一堆缺省值。模型目录仍走这条：`<gw>/v1/models?dialect=openai`（拼法在 `core/gateway.ts` 的 `modelsUrl`，与出站协议无关）。
 
-请求地址自带 query 时必须用 `&` 接在已有参数后面。拼出第二个 `?` 会让它之后的参数被网关忽略——方言静默失效，而请求照样返回 200。
+三宿主的模型请求默认走 responses（`openai-responses`），base 入口为 `/openai/v1` 族。协议标识、默认协议与每种协议的 base 后缀在 `core/protocol.ts` 一处定义，宿主只消费标识与名、不各自猜：
 
+| 协议标识 | 网关端点前缀（`apiBaseUrl`） | SDK baseURL（`apiSdkBaseUrl`） | 说明 |
+| --- | --- | --- | --- |
+| `openai-responses`（默认） | `/openai/v1` | `/openai/v1` | OpenAI SDK 自己拼 `/responses` |
+| `openai-completions` | `/openai/v1` | `/openai/v1` | OpenAI SDK 自己拼 `/chat/completions` |
+| `anthropic-messages` | `/anthropic/v1` | `/anthropic` | Anthropic 官方 SDK 自己拼 `/v1/messages`，baseURL 不能再带 `/v1`（否则打到 `/anthropic/v1/v1/messages`）；opencode 的 anthropic provider 只拼 `/messages`，所以那一侧用端点前缀 `/anthropic/v1` |
+
+手动覆盖入口：`config.json` 顶层 `"api"`（`core/gateway-config.ts` 的 `resolveConfiguredApi` 读取、写错的值报错不静默降级；opencode 把它反查成协议包 `packageForApi`），以及各宿主自己的配置面（pi 的 `PluginOptions.api`、opencode 的 `options.pkg`、dsh 的 `config.api`）；优先级是宿主面 > config.json > 默认。base 拼接在 `core/protocol.ts` 的 `apiBaseUrl` / `apiSdkBaseUrl`：末尾斜杠归一；网关自带 query 时用 `&` 接在已有参数后面（拼出第二个 `?` 会让后面的参数被忽略、请求照样 200——拼错比报错更难查）。google 等没有进 core 后缀表 的协议本插件不承接，按模型拼路径的需求另立单再议。
+
+请求地址自带 query 时必须用 `&` 接在已有参数后面。拼出第二个 `?` 会让它之后的参数被网关忽略——方言静默失效，而请求照样返回 200。这一条对目录与 base 拼接同样成立，收在 `gatewayUrl` / `apiBaseUrl` 两处。
 字段对照：
 
 | openai 渲染 | 含义 |
@@ -127,38 +136,33 @@ interface ModelSpec {
 - 调用方取消（agent 重刷时 abort 上一次）**不算错误**，不写 `lastError`：把它记成错误会让每次正常启动都多一条吓人的警告。
 - 地址写错时不覆盖上一次的网关地址，否则排障时连「原来指哪」都看不出来。
 
-## 探活（只接了 pi）
+## 探活（只接了 pi，只探网关存活）
 
-`core/probe.ts` 按模型并发发一条最小 chat 请求（`max_tokens: 1`），去重、并发上限、超时、分类都在 core；host 只负责取模型名、调一次、把表打印出来。OpenCode 与 dsh 本轮不接线，但可以直接复用同一份 core，不需要各抄一份。
+探活只回答一个问题：网关本身活没活。`core/probe.ts` 发一次 `GET <gw>/health`（带 apiKey 时带 Authorization），不逐模型发请求——这个插件只负责同步模型，某个模型此刻的状态不归它管，探活回答不了也不假装回答。`probeModels` 签名保留（`models` 参数还在），语义改为「要展示的模型名清单」：判定只问一次，逐条摊开同状态、延迟为整次请求耗时。host 只负责取模型名清单、调一次、把表打印出来。OpenCode 与 dsh 本轮不接线，但可以直接复用同一份 core，不需要各抄一份。
 
 状态与处置都在 core 判定，host 只打印状态名：
 
 | 状态 | 触发 | 用户的下一步 |
 | --- | --- | --- |
-| `ok` | 200 | 用这条 |
+| `ok` | 200 且 body 是对象、`status === "ok"` | 网关活着 |
+| `unreachable` | 连接类错误（fetch 抛错、无响应） | 查网关地址 |
 | `auth` | 401 / 403 | 查密钥 / 权限 |
-| `quota` | **402 一律**（HTTP 语义就是 Payment Required，不看正文）；其它状态（含 502）错误体命中额度词（`exceed quota limit` / `quota exceeded` / `insufficient_quota`）也算——额度耗尽该充值/换号、重试无用，所以 502 里额度词优先于上游标记 | 换账号或充值 |
-| `missing` | 404 | 改模型 id |
-| `throttled` | 429 | 等一会再来 |
-| `upstream` | 502 且错误体没有额度词、但能认出上游 400/403；`code`/`status` 必须与 `upstream`/`provider` 同现才认（见「已知缺口」） | 看 `detail` 的上游原文 |
-| `timeout` | fetch 抛 AbortError 或本地计时器到点 | 重试或调高预算 |
-| `unreachable` | 连接类错误 | 查网关地址 |
-| `cancelled` | 调用方的 signal 先到（不是超时，也不是模型的错） | 重新发起 |
-| `unclassified` | 以上都不认 | 读 `detail` 原文 |
+| `timeout` | 本地计时器到点 / fetch 抛 AbortError | 重试或调高预算 |
+| `cancelled` | 调用方的 signal 先到（不是超时，也不是网关的错） | 重新发起 |
+| `unclassified` | 其余：非 200、非 JSON、`status` 不是 `"ok"`——`detail` 带 HTTP 码与截断后的可读摘要 | 读 `detail` 原文 |
 
-**已知缺口**：`upstream` 的判定是「同现」而非精确关联——正文里 `code`/`status` 与 `upstream`/`provider` 同时出现就算，因此网关自己的 `code:403` 若恰好与正文中某处 `provider` 同现，也可能被当成上游标记。detail 保留原文，用户可据以纠正；这只影响一条参考标签，不影响请求本身。
-`detail` 取错误体摘要并截断；错误体先截到 4096 字符再压平/解析——分类只要开头那点线索，几 MB 的正文不该被复制三份。`upstream` 是纯字符串时也要收进摘要。非 JSON、空体、超长体都不能抛；回显的密钥抹成 `***`。`concurrency`/`timeoutMs` 非正、NaN 一律钳回默认值：`concurrency: 0` 钳回默认而不是 1（1 会把全量探活拉成串行），绝不留零 worker 静默返回空表。最坏耗时由 `probePlan` 算出，宿主只把它印成「探活 N 条模型，最坏约 M 秒」，在 await 之前发出；能拿到 ctx 的取消信号就透传给每条 fetch，拿不到就如实不声称支持。URL 与目录一样锁 `dialect=openai`，不依赖网关默认值。
+判定只认 `status` 字段，不解析 `providers` 之类的细节：新口只有 `{status:"ok"}`，旧口的完整 `providers`/`upstreams` 多带字段也无所谓。旧的逐模型分类词（quota / missing / throttled / upstream）连同 402/404/429/502 的分流一起删掉，不再产出——它们回答的是「哪个模型出了什么错」，那是探活不该管的事。
 
-为什么不做成派单闸门：探活测的是一次最小请求，真实派单还带着会话头、思考档位、长上下文。实测探活 502 的模型照样跑得动，所以输出末尾固定一句「探活结果仅供参考，不是派单闸门」，且这条判断不写在 agent 的命令里。
+`detail` 取错误体摘要并截断；错误体先截到 4096 字符再压平/解析——几 MB 的正文不该被复制三份。非 JSON、空体、超长体都不能抛；回显的密钥抹成 `***`。`concurrency`/`timeoutMs` 非正、NaN 一律钳回默认值（签名为兼容保留 probePlan 的计数口径；实际只发一次请求，`worstMs` 就是一次超时预算，与展示几个模型名无关）。宿主把最坏耗时印出来、在 await 之前发出；能拿到 ctx 的取消信号就透传，拿不到就如实不声称支持。
+
+为什么输出末尾固定一句「探活只探网关本身是否存活，不代表某个模型此刻能不能用」：网关活着不保证派单能成（真实派单还带着会话头、思考档位、长上下文），网关没答上也不等于模型不可用。这条判断只写在探活的输出里，不做成派单闸门。
 
 ## pi
 
 - 用扩展注册路径（`registerProvider`），不是写 `models.json`。
 - **`cost` 与 `compat` 必须写在每条模型上**。pi 对两条注册路径的归一化程度不同（1.5.2，`provider-composer.js`）：`models.json` 一路由 `modelFromJson()` 补 `cost` 默认值、`applyModelsJson()` 用 `mergeCompat` 把 provider 级 `compat` 并进每条模型；扩展注册一路的 `extensionModelFromDefinition()` 只是展开定义，provider 级的一个都不下发。缺了会怎样（实测）：
   - 缺 `cost`：请求在第一个 SSE 事件上抛 `Cannot read properties of undefined (reading 'tiers')`。
-  - 缺 `compat.sendSessionAffinityHeaders`：不发 `x-session-affinity`，网关拿不到会话 id，回 `502 … MissingSessionID`。
-  - 缺 `compat.forceAdaptiveThinking`：pi 不发 `output_config.effort` 而发 `thinking.budget_tokens`，`thinkingLevelMap` 整条被绕过。
-- `thinkingLevelMap` 的档位收敛**往下取，不往上取**：档位是成本与延迟的旋钮，pi 默认 medium，往上取等于把「没写档位」变成「思考拉满」。
+- **compat 按协议分开写（默认 responses）**。responses 的 compat 形状（pi-ai 1.5.2 `dist/providers/compat-schema.d.ts` 的 `OpenAIResponsesCompatSchema`）没有 `sendSessionAffinityHeaders` 也没有 `forceAdaptiveThinking`；会话亲和在 responses 走 `session-id` 头（`sessionAffinityFormat: "openai"` 必须显式，缺省由 provider/openrouter.ai 检测）+ 请求体 `prompt_cache_key`。`forceAdaptiveThinking` 与 `sendSessionAffinityHeaders` 只在 anthropic-messages 协议下保留（旧口径：缺 `forceAdaptiveThinking` 时 pi 发 `thinking.budget_tokens` 而非 `output_config.effort`，整条绕过）；openai-completions 下保留 `sendSessionAffinityHeaders: true`（pi-ai completions 内部据此发 `x-session-affinity` 头）。旧 TS 网关实测三口带会话头均 200，只证明旧口径，不对新 Go 网关头行为下断言。
 - 已知行为：网关档位里出现 `default`（pi 没有这一档）时它排在已知档位之后，于是 pi 的 `max` 会映到 `default`。这是上游报出来的形状，不是插件的选择。
 - 写缓存价恒为 0：网关只报输入 / 输出 / 读缓存三侧。网关没报价时四格全 0——0 在 pi 里表示不计价，pi 没有「未知价格」这个状态。
 
@@ -170,13 +174,13 @@ interface ModelSpec {
   ```text
   模型：{ id, modelID, providerID, name,
           capabilities: { tools, input: [...], output: [...] },
-          variants: [{ id, settings: { thinking: … } }], time: { released }, cost: [], status: "active",
+          variants: [{ id, settings: { … } }], time: { released }, cost: [], status: "active",
           enabled: true, limit: { context, output } }
   provider：{ id, name, activation, package, settings: { baseURL, apiKey } }
   ```
 
-- **档位在 OpenCode 上靠 `variants` 表达**。v2 没有 `capabilities.reasoning`；条目形状取自 opencode 源码 `packages/core/src/variant.ts`：按 provider 的 `package` 生成，我们用的 `@opencode/ai/providers/anthropic` 对应 `anthropicMessages` 协议——有 effort 时每档一条 `{ id, settings: { thinking: { type: "adaptive", display: "summarized", effort } } }`（`off`/`none` 为 `{ type: "disabled" }`），没有 effort 时是 `none` + `thinking` 的 toggle 两条。数据源是 core 的 `ModelSpec.reasoning` 与 `ModelSpec.efforts`（与 pi 的 `thinkingLevelMap` 同源）；`reasoning === false` 恒为空数组，绝不替网关改档位名、也不去重。
-- `package` 必须是导出 `model(modelID, settings)` 的模块。用 `@ai-sdk/anthropic`（v1 写法）能加载但请求失败；`@opencode/ai/providers/anthropic` 可用。
+- **档位在 OpenCode 上靠 `variants` 表达**。v2 没有 `capabilities.reasoning`；条目形状取自 opencode 源码 `packages/core/src/variant.ts`：按 provider 的 `package` 分叉——默认包是 `@opencode/ai/providers/openai-compatible-responses`（`openResponses` 协议，variant.ts:117-120），每档一条 `{ id, settings: { reasoningEffort: effort, reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } }`（`responsesEffort`，variant.ts:113-115），`off`/`none` 档 id=`"none"` 且不带 `reasoningEffort`（toggle 的 off 条在 efforts() 外承载，variant.ts:54）；开关（efforts 为空）时给 `none` + `thinking` 两条，thinking 档同 `responsesEffort("high")` 形状。数据源是 core 的 `ModelSpec.reasoning` 与 `ModelSpec.efforts`（与 pi 的 `thinkingLevelMap` 同源）；`reasoning === false` 恒为空数组，绝不替网关改档位名、也不去重。选这个包而不是 `@opencode/ai/providers/openai` 的依据：后者走 `openaiResponses`（variant.ts:108-111），effort 默认值带 `none`/`minimal`/`xhigh` 并按 `id.startsWith("openai/")` 分叉，且其 routes 是 `[responses, chat]` 双路，与「纯 responses 语义、与 chat 兼容包区分明确」的取向不合；前者是纯 OpenResponses，`Endpoint.path` 拼 `baseURL + "/responses"`。
+- `package` 必须是导出 `model(modelID, settings)` 的模块：`@ai-sdk/anthropic`（v1 写法）能加载但请求失败；`@opencode/ai/providers/openai-compatible-responses` 取自 opencode 源码的 provider 表（见上条依据），换包就是换方言，换之前先验一次真实请求。
 - 配置键是复数 `plugins`，条目必须是目录。
 - `toolCall === null` 时按支持处理（与 pi 缺省一致）；`modalities === null` 时退回录制常量。
 
@@ -193,9 +197,12 @@ interface ModelSpec {
 
   走了哪条分叉要留下痕迹（状态与日志里记 `mutate+revision` / `replace` 之类）。
 - `llm-pi-ai` 的模型级 `reasoningEfforts` **不是字符串数组**，是 `false | dict`：键必须落在封闭词汇 `off|minimal|low|medium|high|xhigh|max`，值是协议里的拼写，`off` 可以是 `null`（什么也不发）。塞成数组会被 schemastery 拒：`reasoningEfforts expected false | {…} but got [...]`，于是写入必然失败、agent 完全不可用。交集为空时整个字段省略（不是 `[]`，也不是 `{}`）。
-- 默认方言是 `openai-completions`，不是 pi 那边的 `anthropic-messages`。实测对网关各发一次最小请求：anthropic 路径的 thinking 块 `signature` 是空串（需要 `allowEmptySignature` 兼容开关才容忍），多轮回放有风险；openai 路径的推理走 `reasoning_content`，无签名回放问题。
-- `baseURL` 口径跟着方言变：`openai-completions` 带 `/v1`，`anthropic-messages` 到路由根。
+- 默认协议是 `openai-responses`，与 pi 一致（旧口径曾选 openai-completions 避 anthropic 的空签名 thinking 块；现默认 responses 同理避开该风险）。手动覆盖走插件配置 `config.api`，优先级高于 `config.json` 的 `"api"`。google-generative-ai 不在本轮支持范围，`validate` 继续拒绝。
+- `baseURL` 口径跟着协议变（`apiSdkBaseUrl`，pi-ai 走 Anthropic 官方 SDK 拼 `/v1/messages`）：`openai-responses` 与 `openai-completions` 都带 `/openai/v1`，`anthropic-messages` 到 `/anthropic`（不能再带 `/v1`）。
 - `apiKeyEnv` 只写环境变量**名**，密钥本身绝不进配置。
+- 启动时等 `llm-pi-ai` 的 settings 条目变为 ACTIVE 再同步：dsh 并发激活插件且 `settings.describe()` 只列 ACTIVE 条目，本插件只 `inject ["settings"]`，会在 `llm-pi-ai`（`inject ["llm"]`）还处于加载态时先跑。直接 `describe()` 会把「暂时看不到 providers」判成永久失败，真实 headless 启动里路由永不注册。改为订阅 `settings/document-updated` 直到条目出现（上限 `config.settingsReadyTimeoutMs`，默认 5 秒），超时仍报原来那句找不到条目的错。
+- dsh 的 ctx 是反射代理，读没有 inject 的属性会抛 `cannot get property "..." without inject`；context 也没有 `signal` 服务，所以同步不传取消信号（访问 `ctx.signal` 会让真实插件在注册前崩掉）。
+- 启动写入不能在 `apply` 里直接 `await settings.mutate`：dsh 的 `configEditor.edit`（0.3.0-rc.3 源码同）会先 `reconcileProfilePatches` → `ctx.loader.await()`，而 loader 的待办里包含本插件仍在 LOADING 的 fiber，变成自己等自己死锁。启动路径改为分两段：先把 `providers.<route>` 合并进 `llm-pi-ai` 的内存 config 并调用条目的 `entry.update`（差异全在 volatile 的 `providers` 下，`loader/volatile-update` 同步触发 `llm-pi-ai` 重注册路由，不触发 `loader.await`），让首个请求前路由就位；`apply` 返回后再由 `state.ready` 做 `settings.mutate` 持久化（写入前重读 `describe` 拿最新 revision，成功/失败都回写 `state.report` 与 `state.lastError`，不产生未处理异常）。
 
 
 ## 会话身份头
@@ -252,6 +259,9 @@ dsh 的两处宿主约束值得记下：它的 provider profile 只有**静态**
 - `scripts/check-boundary.ts` 管层与层之间的边界，属于全仓，不属于任何单个适配器。
 - 每条分叉（能力探测、方言、cost 语义）都要有能变红的用例：改一处实现，跑测试必须红。
 
+## 已知缺口
+
+新 Go 网关路由未 ready，本轮只对旧 TS 网关（6450）与本地结构验证，不对新网关的头行为下断言。旧网关实测 responses/chat/messages 三口带会话头均 200，只证明旧口径。各宿主对新口的真实请求（responses 的 `session-id` + `prompt_cache_key`、opencode 纯 responses 包、dsh 的 responses baseURL）都还没在新口上验过，待网关 ready 后逐宿主实测。google-generative-ai 协议不在本轮支持范围。
 ## 非目标
 
 - 不做局域网扫描找网关：只试解析出的那一个地址。猜错等于对着错的网关取清单。

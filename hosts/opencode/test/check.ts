@@ -34,7 +34,7 @@ import plugin, {
   type OpencodePluginOptions,
   type OpencodeV2Context,
 } from "../index.ts";
-import { DEFAULT_PACKAGE, toV2Model, toV2Payload, type OpencodeV2Payload } from "../v2.ts";
+import { apiForPackage, DEFAULT_PACKAGE, toV2Model, toV2Payload, type OpencodeV2Payload } from "../v2.ts";
 import {
   DEFAULT_GATEWAY,
   DEFAULT_TIMEOUT_MS,
@@ -257,8 +257,8 @@ const ONE_PAYLOAD: OpencodeV2Payload = {
     id: "agentfacade",
     name: "AgentFacade (main route)",
     activation: "enabled",
-    package: "@opencode/ai/providers/anthropic",
-    settings: { baseURL: `${GATEWAY}/v1`, apiKey: "public" },
+    package: "@opencode/ai/providers/openai-compatible-responses",
+    settings: { baseURL: `${GATEWAY}/openai/v1`, apiKey: "public" },
   },
   models: [
     {
@@ -270,10 +270,10 @@ const ONE_PAYLOAD: OpencodeV2Payload = {
       name: "model-01",
       capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
       // 连 capabilities.reasoning 都没报的条目：core 按「不知道 ≠ 不支持」给 true，档位是空的
-      // → 这里就该是 none/thinking 那对 toggle，不是空数组
+      // → 这里就该是 none/high 那对 toggle（responses 形状），不是空数组
       variants: [
-        { id: "none", settings: { thinking: { type: "disabled" } } },
-        { id: "thinking", settings: { thinking: { type: "adaptive", display: "summarized" } } },
+        { id: "none", settings: {} },
+        { id: "high", settings: { reasoningEffort: "high", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
       ],
       time: { released: 0 },
       cost: [],
@@ -297,10 +297,10 @@ check(
     name: "Model 01",
     capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
     variants: [
-      { id: "none", settings: { thinking: { type: "disabled" } } },
-      { id: "low", settings: { thinking: { type: "adaptive", display: "summarized", effort: "low" } } },
-      { id: "high", settings: { thinking: { type: "adaptive", display: "summarized", effort: "high" } } },
-      { id: "max", settings: { thinking: { type: "adaptive", display: "summarized", effort: "max" } } },
+      { id: "none", settings: {} },
+      { id: "low", settings: { reasoningEffort: "low", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+      { id: "high", settings: { reasoningEffort: "high", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+      { id: "max", settings: { reasoningEffort: "max", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
     ],
     time: { released: 0 },
     cost: [],
@@ -408,34 +408,33 @@ check(
 );
 
 check(
-  "档位：reasoning 且 efforts 非空 → 每档一条 variant（off 是 disabled，其余 adaptive 带同名 effort）",
+  "档位：reasoning 且 efforts 非空 → 每档一条 variant（off/none 是 id=none 且不带 reasoningEffort，其余 responses 形状带同名 reasoningEffort）",
   same(toV2Model(SPEC).variants, [
-    { id: "none", settings: { thinking: { type: "disabled" } } },
-    { id: "low", settings: { thinking: { type: "adaptive", display: "summarized", effort: "low" } } },
-    { id: "high", settings: { thinking: { type: "adaptive", display: "summarized", effort: "high" } } },
-    { id: "max", settings: { thinking: { type: "adaptive", display: "summarized", effort: "max" } } },
+    { id: "none", settings: {} },
+    { id: "low", settings: { reasoningEffort: "low", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+    { id: "high", settings: { reasoningEffort: "high", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+    { id: "max", settings: { reasoningEffort: "max", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
   ]),
   brief(toV2Model(SPEC).variants),
 );
 
 check(
-  "档位：none 与 off 走同一条 disabled 路（网关两种拼法都出现过）",
+  "档位：none 与 off 走同一条 none 路（网关两种拼法都出现过），且 none 档不带 reasoningEffort",
   same(toV2Model({ ...SPEC, efforts: ["none", "high"] }).variants, [
-    { id: "none", settings: { thinking: { type: "disabled" } } },
-    { id: "high", settings: { thinking: { type: "adaptive", display: "summarized", effort: "high" } } },
+    { id: "none", settings: {} },
+    { id: "high", settings: { reasoningEffort: "high", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
   ]),
   brief(toV2Model({ ...SPEC, efforts: ["none", "high"] }).variants),
 );
 
 check(
-  "档位：reasoning 但 efforts 为空 → none + thinking 的 toggle 两条（空档位不是「关掉思考」）",
+  "档位：reasoning 但 efforts 为空 → none + high 的 toggle 两条（responses 形状，空档位不是「关掉思考」）",
   same(toV2Model({ ...SPEC, efforts: [] }).variants, [
-    { id: "none", settings: { thinking: { type: "disabled" } } },
-    { id: "thinking", settings: { thinking: { type: "adaptive", display: "summarized" } } },
+    { id: "none", settings: {} },
+    { id: "high", settings: { reasoningEffort: "high", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
   ]),
   brief(toV2Model({ ...SPEC, efforts: [] }).variants),
 );
-
 // 反向用例：不支持思考的模型不许被塞进任何一种档位（否则选择器里会多出选不动的档）
 check(
   "档位：reasoning=false → variants 仍是空数组（带着 efforts 也不塞）",
@@ -454,10 +453,10 @@ check(
 check(
   "档位：id 原样搬，拼错的 midium 与重复的 high 都不改名不去重",
   same(toV2Model({ ...SPEC, efforts: ["high", "off", "midium", "high"] }).variants, [
-    { id: "high", settings: { thinking: { type: "adaptive", display: "summarized", effort: "high" } } },
-    { id: "none", settings: { thinking: { type: "disabled" } } },
-    { id: "midium", settings: { thinking: { type: "adaptive", display: "summarized", effort: "midium" } } },
-    { id: "high", settings: { thinking: { type: "adaptive", display: "summarized", effort: "high" } } },
+    { id: "high", settings: { reasoningEffort: "high", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+    { id: "none", settings: {} },
+    { id: "midium", settings: { reasoningEffort: "midium", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+    { id: "high", settings: { reasoningEffort: "high", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
   ]),
   brief(toV2Model({ ...SPEC, efforts: ["high", "off", "midium", "high"] }).variants),
 );
@@ -465,7 +464,7 @@ check(
 {
   // toggle 那一对每次都要新建：就地改一条模型的 variants 不该污染下一次调用（共享常量的经典漏法）
   const mutated = toV2Model({ ...SPEC, efforts: [] });
-  mutated.variants.push({ id: "extra", settings: { thinking: { type: "disabled" } } });
+  mutated.variants.push({ id: "extra", settings: {} });
   check(
     "档位：variants 数组不是共享常量",
     toV2Model({ ...SPEC, efforts: [] }).variants.length === 2,
@@ -494,32 +493,63 @@ check(
   check("capabilities 的数组不是共享常量", toV2Model(SPEC).capabilities.input.length === 2, brief(toV2Model(SPEC).capabilities.input));
 }
 
-// ── baseURL 拼法 ─────────────────────────────────────────────────────────
-
+// ── baseURL 拼法（三协议口径；签名以实现单为准，第二参缺失时默认那条照样红） ───
+//
+// providerBaseUrl 的第二参是协议标识（api），包名→协议的换算走 v2 的 apiForPackage。
+// 这里按「providerBaseUrl(gateway, api?)」逐字钉三协议。
 console.log("");
-console.log("providerBaseUrl（baseURL 末尾斜杠归一，并补上 /v1）");
+console.log("providerBaseUrl（baseURL 末尾斜杠归一，按协议拼后缀）");
+
+function baseUrlFor(gateway: string, pkg?: string): unknown {
+  const fn = providerBaseUrl as unknown as (gw: string, api?: string) => unknown;
+  try {
+    return pkg === undefined ? fn(gateway) : fn(gateway, apiForPackage(pkg));
+  } catch (error) {
+    return `(threw: ${error instanceof Error ? error.message : String(error)})`;
+  }
+}
 
 check(
-  "根地址 → 带 /v1",
-  providerBaseUrl("http://gw.example:6450") === "http://gw.example:6450/v1",
-  providerBaseUrl("http://gw.example:6450"),
+  "默认（不带协议参）→ 根地址拼 /openai/v1",
+  baseUrlFor("http://gw.example:6450") === "http://gw.example:6450/openai/v1",
+  String(baseUrlFor("http://gw.example:6450")),
 );
 check(
-  "末尾一个斜杠 → 不变 …//v1",
-  providerBaseUrl("http://gw.example:6450/") === "http://gw.example:6450/v1",
-  providerBaseUrl("http://gw.example:6450/"),
+  "responses 包 → /openai/v1",
+  baseUrlFor("http://gw.example:6450", "@opencode/ai/providers/openai-compatible-responses") ===
+    "http://gw.example:6450/openai/v1",
+  String(baseUrlFor("http://gw.example:6450", "@opencode/ai/providers/openai-compatible-responses")),
+);
+check(
+  "completions/chat 包 → /openai/v1（与 responses 同前缀）",
+  baseUrlFor("http://gw.example:6450", "@opencode/ai/providers/openai-compatible") === "http://gw.example:6450/openai/v1",
+  String(baseUrlFor("http://gw.example:6450", "@opencode/ai/providers/openai-compatible")),
+);
+check(
+  "anthropic 包 → /anthropic/v1（手动切协议时 baseURL 分叉）",
+  baseUrlFor("http://gw.example:6450", "@opencode/ai/providers/anthropic") === "http://gw.example:6450/anthropic/v1",
+  String(baseUrlFor("http://gw.example:6450", "@opencode/ai/providers/anthropic")),
+);
+check(
+  "末尾一个斜杠 → 不变 …//openai",
+  baseUrlFor("http://gw.example:6450/") === "http://gw.example:6450/openai/v1",
+  String(baseUrlFor("http://gw.example:6450/")),
 );
 check(
   "末尾三个斜杠也归一",
-  providerBaseUrl("http://gw.example:6450///") === "http://gw.example:6450/v1",
-  providerBaseUrl("http://gw.example:6450///"),
+  baseUrlFor("http://gw.example:6450///") === "http://gw.example:6450/openai/v1",
+  String(baseUrlFor("http://gw.example:6450///")),
 );
 check(
   "两端空白与斜杠一起归一",
-  providerBaseUrl("  http://gw.example:6450/  ") === "http://gw.example:6450/v1",
-  providerBaseUrl("  http://gw.example:6450/  "),
+  baseUrlFor("  http://gw.example:6450/  ") === "http://gw.example:6450/openai/v1",
+  String(baseUrlFor("  http://gw.example:6450/  ")),
 );
-
+check(
+  "末尾斜杠 + anthropic 包 → /anthropic/v1 也不重复斜杠",
+  baseUrlFor("http://gw.example:6450///", "@opencode/ai/providers/anthropic") === "http://gw.example:6450/anthropic/v1",
+  String(baseUrlFor("http://gw.example:6450///", "@opencode/ai/providers/anthropic")),
+);
 // ── 映射：整份清单 ───────────────────────────────────────────────────────
 
 console.log("");
@@ -534,8 +564,8 @@ check(
       id: "agentfacade",
       name: "AgentFacade (main route)",
       activation: "enabled",
-      package: "@opencode/ai/providers/anthropic",
-      settings: { baseURL: "http://gateway.example:6450/v1", apiKey: "public" },
+      package: "@opencode/ai/providers/openai-compatible-responses",
+      settings: { baseURL: "http://gateway.example:6450/openai/v1", apiKey: "public" },
     },
     models: [
       {
@@ -545,10 +575,10 @@ check(
         name: "Model 01",
         capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
         variants: [
-          { id: "none", settings: { thinking: { type: "disabled" } } },
-          { id: "low", settings: { thinking: { type: "adaptive", display: "summarized", effort: "low" } } },
-          { id: "high", settings: { thinking: { type: "adaptive", display: "summarized", effort: "high" } } },
-          { id: "max", settings: { thinking: { type: "adaptive", display: "summarized", effort: "max" } } },
+          { id: "none", settings: {} },
+          { id: "low", settings: { reasoningEffort: "low", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+          { id: "high", settings: { reasoningEffort: "high", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
+          { id: "max", settings: { reasoningEffort: "max", reasoningSummary: "auto", include: ["reasoning.encrypted_content"] } },
         ],
         time: { released: 0 },
         cost: [],
@@ -564,8 +594,8 @@ check(
 check("info.id 是 agentfacade", PAYLOAD.info.id === "agentfacade" && PAYLOAD.info.id === PROVIDER_ID, PAYLOAD.info.id);
 check("info.activation 是 enabled（不写就是 auto 的语义）", PAYLOAD.info.activation === "enabled", PAYLOAD.info.activation);
 check(
-  "package 默认是 DEFAULT_PACKAGE（实测能用的那个）",
-  PAYLOAD.info.package === DEFAULT_PACKAGE && DEFAULT_PACKAGE === "@opencode/ai/providers/anthropic",
+  "package 默认是 DEFAULT_PACKAGE（responses 包）",
+  PAYLOAD.info.package === DEFAULT_PACKAGE && DEFAULT_PACKAGE === "@opencode/ai/providers/openai-compatible-responses",
   PAYLOAD.info.package,
 );
 check(
@@ -580,17 +610,44 @@ check(
   toV2Payload([SPEC], { baseUrl: GATEWAY, apiKey: API_KEY, displayName: "Fake" }).info.name === "Fake",
   toV2Payload([SPEC], { baseUrl: GATEWAY, apiKey: API_KEY, displayName: "Fake" }).info.name,
 );
-check("settings.baseURL 以 /v1 结尾", PAYLOAD.info.settings.baseURL.endsWith("/v1"), PAYLOAD.info.settings.baseURL);
+check("settings.baseURL 以 /openai/v1 结尾（默认 responses）", PAYLOAD.info.settings.baseURL.endsWith("/openai/v1"), PAYLOAD.info.settings.baseURL);
 check(
-  "settings.baseURL 里不出现 //v1（AI SDK 不会替我们归一）",
-  !PAYLOAD.info.settings.baseURL.includes("//v1"),
+  "settings.baseURL 里不出现 //openai（AI SDK 不会替我们归一）",
+  !PAYLOAD.info.settings.baseURL.includes("//openai"),
   PAYLOAD.info.settings.baseURL,
 );
 check(
-  "网关地址带末尾斜杠时也不出现 //v1",
-  !toV2Payload([SPEC], { baseUrl: `${GATEWAY}///`, apiKey: API_KEY }).info.settings.baseURL.includes("//v1"),
+  "网关地址带末尾斜杠时也不出现双斜杠",
+  !toV2Payload([SPEC], { baseUrl: `${GATEWAY}///`, apiKey: API_KEY }).info.settings.baseURL.includes("//openai"),
   toV2Payload([SPEC], { baseUrl: `${GATEWAY}///`, apiKey: API_KEY }).info.settings.baseURL,
 );
+{
+  // 手动切回 anthropic：pkg 改 package 的同时 baseURL 与 variants 都要跟着换回去，
+  // 三者不一致就等于一半走 responses、一半走 anthropic —— 真机上就是 404/协议错误。
+  const anthropicPayload = toV2Payload([SPEC], { baseUrl: GATEWAY, apiKey: API_KEY, pkg: "@opencode/ai/providers/anthropic" });
+  check(
+    "手动 pkg=anthropic → package 与 baseURL 一起分叉到 /anthropic/v1",
+    anthropicPayload.info.package === "@opencode/ai/providers/anthropic" &&
+      anthropicPayload.info.settings.baseURL === `${GATEWAY}/anthropic/v1`,
+    brief(anthropicPayload.info),
+  );
+  check(
+    "手动 pkg=anthropic → variants 不是 responses 形状（带 thinking adaptive/disabled）",
+    same(anthropicPayload.models[0]?.variants, [
+      { id: "none", settings: { thinking: { type: "disabled" } } },
+      { id: "low", settings: { thinking: { type: "adaptive", display: "summarized", effort: "low" } } },
+      { id: "high", settings: { thinking: { type: "adaptive", display: "summarized", effort: "high" } } },
+      { id: "max", settings: { thinking: { type: "adaptive", display: "summarized", effort: "max" } } },
+    ]),
+    brief(anthropicPayload.models[0]?.variants),
+  );
+  const completionsPayload = toV2Payload([SPEC], { baseUrl: GATEWAY, apiKey: API_KEY, pkg: "@opencode/ai/providers/openai-compatible" });
+  check(
+    "手动 pkg=openai-compatible（chat/completions）→ baseURL 走 /openai/v1",
+    completionsPayload.info.settings.baseURL === `${GATEWAY}/openai/v1`,
+    completionsPayload.info.settings.baseURL,
+  );
+}
 check("settings.apiKey 原样交给 settings", PAYLOAD.info.settings.apiKey === "public" && API_KEY === "public", PAYLOAD.info.settings.apiKey);
 check(
   "models.length 与输入一致，顺序也一致（数组，不是按 id 键控的表）",
@@ -607,6 +664,39 @@ check(
   brief(toV2Payload([], { baseUrl: GATEWAY, apiKey: API_KEY })),
 );
 
+
+// ── 手动切协议：pkg=anthropic 时整份恢复旧形状 ────────────────────────────────
+// variant 形状绑在 package 上：responses 包吃 reasoningEffort 设置，anthropic 包吃 thinking 设置。
+// 只换 baseURL 不换 variant（或反之）会在真机上直接协议错。toV2Model 本身不带 pkg 入参，
+// 所以这里经 toV2Payload 的真入口断言「整份 payload 一起分叉」；实现单若把 variant 生成
+// 也收到 toV2Model 的第二参上、toV2Payload 只是透传，这条依然成立。
+
+console.log("");
+console.log("手动切协议：pkg=anthropic 的整份 payload");
+{
+  const manual = toV2Payload([SPEC], { baseUrl: GATEWAY, apiKey: API_KEY, pkg: "@opencode/ai/providers/anthropic" });
+  check(
+    "pkg=anthropic 的整份 payload 恢复 anthropic 形状（package/baseURL/variants 三处一起）",
+    manual.info.package === "@opencode/ai/providers/anthropic" &&
+      manual.info.settings.baseURL === `${GATEWAY}/anthropic/v1` &&
+      same(manual.models[0]?.variants, [
+        { id: "none", settings: { thinking: { type: "disabled" } } },
+        { id: "low", settings: { thinking: { type: "adaptive", display: "summarized", effort: "low" } } },
+        { id: "high", settings: { thinking: { type: "adaptive", display: "summarized", effort: "high" } } },
+        { id: "max", settings: { thinking: { type: "adaptive", display: "summarized", effort: "max" } } },
+      ]),
+    brief(manual),
+  );
+  const manualToggle = toV2Payload([{ ...SPEC, efforts: [] }], { baseUrl: GATEWAY, apiKey: API_KEY, pkg: "@opencode/ai/providers/anthropic" });
+  check(
+    "pkg=anthropic 且 efforts 为空 → thinking toggle 两条恢复（不是 responses 的空设置）",
+    same(manualToggle.models[0]?.variants, [
+      { id: "none", settings: { thinking: { type: "disabled" } } },
+      { id: "thinking", settings: { thinking: { type: "adaptive", display: "summarized" } } },
+    ]),
+    brief(manualToggle.models[0]?.variants),
+  );
+}
 // ── setup：成功 ──────────────────────────────────────────────────────────
 
 console.log("");
@@ -802,8 +892,8 @@ console.log("setup：pkg / displayName 选项");
   );
   check("displayName 选项覆盖 info.name", added[0]?.info.name === "Fake Route", brief(added[0]?.info));
   check(
-    "覆盖 package/name 不动别的（模型表逐字不变）",
-    same(added[0]?.models, ONE_PAYLOAD.models) && added[0]?.info.settings.baseURL === `${GATEWAY}/v1`,
+    "覆盖 package/name 不动别的（模型表逐字不变；pkg=openai-compatible 走 /openai/v1）",
+    same(added[0]?.models, ONE_PAYLOAD.models) && added[0]?.info.settings.baseURL === `${GATEWAY}/openai/v1`,
     brief(added[0]),
   );
 }
@@ -1025,8 +1115,8 @@ check(
   String(EXPECTED.models.length),
 );
 check(
-  "快照的 baseURL 是网关根 + /v1",
-  EXPECTED.info.settings.baseURL === `${GATEWAY}/v1`,
+  "快照的 baseURL 是网关根 + /openai/v1（默认 responses）",
+  EXPECTED.info.settings.baseURL === `${GATEWAY}/openai/v1`,
   EXPECTED.info.settings.baseURL,
 );
 
@@ -1524,5 +1614,43 @@ check("默认导出没有 v1 遗留的 server 一格", !("server" in plugin), br
 }
 
 console.log("");
+// ── config.json 的 api → 协议包与 baseURL ────────────────────────────────────
+console.log("");
+console.log("config.json 的 api（包名/baseURL 跟着协议走）");
+
+{
+  const seed = (body: unknown): string => {
+    const home = tempHome();
+    fs.mkdirSync(path.join(home, ".config", "agentfacade"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".config", "agentfacade", "config.json"), JSON.stringify(body));
+    return home;
+  };
+  const { impl } = captureFetch(() => jsonResponse(ONE_LISTED));
+  const anthropicHome = seed({ api: "anthropic-messages" });
+  const anthropic = await runSetup({
+    env: { OPENCODE_FACADE_GATEWAY: GATEWAY },
+    fetchOptions: { fetchImpl: impl },
+    pluginOptions: { home: anthropicHome },
+  });
+  check(
+    "config.json api=anthropic-messages → package 切 anthropic，baseURL 走 /anthropic/v1",
+    anthropic.added.length === 1 &&
+      anthropic.added[0].info.package === "@opencode/ai/providers/anthropic" &&
+      anthropic.added[0].info.settings.baseURL === `${GATEWAY}/anthropic/v1`,
+    brief(anthropic.added[0]),
+  );
+  const badHome = seed({ api: "carrier-pigeon" });
+  const bad = await runSetup({
+    env: { OPENCODE_FACADE_GATEWAY: GATEWAY },
+    fetchOptions: { fetchImpl: impl },
+    pluginOptions: { home: badHome },
+  });
+  check(
+    "config.json api 写错 → 不注册、警告点名 api",
+    bad.added.length === 0 && bad.warnings.some((w) => w.includes("api")),
+    JSON.stringify(bad),
+  );
+}
+
 console.log(fail === 0 ? `全部通过（${pass} 条）` : `${fail} 条失败，${pass} 条通过`);
 process.exit(fail === 0 ? 0 : 1);

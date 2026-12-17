@@ -142,6 +142,25 @@ export interface WriteOptions {
   value: PiAiProviderProfile;
 }
 
+/** 校验目标路由允许写：旧版自己按形状校验，新版问 isVolatilePath。失败返回一句人话，成功返回 null。 */
+export function checkProviderWritable(
+  host: SettingsHost,
+  caps: Capabilities,
+  providerName: string,
+  value: PiAiProviderProfile,
+): string | null {
+  if (caps.ownVolatileCheck) {
+    // 旧版没有 isVolatilePath：自己按 Config 形状校验，校验不过就拒绝 —— 写进去是一份启动时炸的配置
+    const invalid = validateProviderProfile(value);
+    if (invalid !== null) return `${invalid} — refusing to write providers.${providerName}`;
+    return null;
+  }
+  if (!isVolatile(host, ["providers", providerName])) {
+    return `dsh rejected providers.${providerName} as a non-volatile config path — refusing to write (never falls back to editing files)`;
+  }
+  return null;
+}
+
 /**
  * 把 provider profile 写进 `providers.<route>`：校验 → 按能力选写 API → 冲突重读重试一次。
  * 任何一步失败都返回 ok:false 并带一句人话；**绝不**在这里动文件。
@@ -151,21 +170,8 @@ export async function writeProvider(options: WriteOptions): Promise<WriteOutcome
   let entry = options.descriptor;
   const target = ["providers", providerName];
 
-  if (caps.ownVolatileCheck) {
-    // 旧版没有 isVolatilePath：自己按 Config 形状校验，校验不过就拒绝 —— 写进去是一份启动时炸的配置
-    const invalid = validateProviderProfile(value);
-    if (invalid !== null) {
-      return { ok: false, path: caps.write, ns: entry.ns, error: `${invalid} — refusing to write providers.${providerName}` };
-    }
-  } else if (!isVolatile(host, target)) {
-    return {
-      ok: false,
-      path: caps.write,
-      ns: entry.ns,
-      error: `dsh rejected providers.${providerName} as a non-volatile config path — refusing to write (never falls back to editing files)`,
-    };
-  }
-
+  const rejected = checkProviderWritable(host, caps, providerName, value);
+  if (rejected !== null) return { ok: false, path: caps.write, ns: entry.ns, error: rejected };
   const write = caps.write;
 
   const submit = async (current: SettingsDescriptor): Promise<boolean> => {

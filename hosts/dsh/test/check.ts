@@ -40,7 +40,6 @@ import type { PollerTimers } from "../../../core/poll.ts";
 
 import {
   registerSessionHeaders,
-  type DshEventHost,
   type DshRequestHeadersListener,
   type DshRequestHeadersRequest,
 } from "../session-headers.ts";
@@ -289,7 +288,7 @@ const SEEDED = {
  * 两边一起动是刻意的：防止「改了映射但测试还绿」。
  *
  *
- * api 是 openai-completions（docs/design.md 的实测结论），所以 baseURL 带 /v1。
+ * 默认 api 是 openai-responses（与 pi 一致），所以 baseURL 带 /openai/v1；anthropic-messages 走 SDK base（/anthropic）。
  *
  * reasoningEfforts 按 llm-pi-ai 的**契约**写（不是按我们自己发出去的形状写）：
  *   · dict（不是数组），键是封闭词汇的 dsh 档位，键顺序 = 网关顺序；
@@ -300,8 +299,8 @@ const SEEDED = {
  */
 const EXPECTED_PROFILE: PiAiProviderProfile = {
   displayName: "AgentFacade (main route)",
-  api: "openai-completions",
-  baseURL: "http://gateway.example:6450/v1",
+  api: "openai-responses",
+  baseURL: "http://gateway.example:6450/openai/v1",
   apiKeyEnv: "AGENTFACADE_API_KEY",
   models: [
     {
@@ -332,8 +331,8 @@ const EXPECTED_PROFILE: PiAiProviderProfile = {
  */
 const EXPECTED_APPLIED_PROFILE: PiAiProviderProfile = {
   displayName: "AgentFacade (main route)",
-  api: "openai-completions",
-  baseURL: "http://gateway.example:6450/v1",
+  api: "openai-responses",
+  baseURL: "http://gateway.example:6450/openai/v1",
   apiKeyEnv: "AGENTFACADE_API_KEY",
   models: [
     { id: "agentfacade-large", name: "agentfacade-large", contextWindow: 200000, maxTokens: 4096 },
@@ -458,7 +457,7 @@ console.log("provider profile（期望值手写）");
 
 {
   const profile = toProviderProfile(SPECS, { baseUrl: GATEWAY, api: DEFAULT_API, apiKeyEnv: DEFAULT_API_KEY_ENV });
-  check("默认方言 openai-completions：baseURL 带 /v1（docs/design.md 的实测结论）", profile.baseURL === `${GATEWAY}/v1`, profile.baseURL);
+  check("默认方言 openai-responses：baseURL 带 /openai/v1", profile.baseURL === `${GATEWAY}/openai/v1`, profile.baseURL);
   check("provider profile 与手写快照逐字一致", same(profile, EXPECTED_PROFILE), JSON.stringify(profile));
   // ── 契约断言：按 llm-pi-ai 的真实 schema 断言，而不是按我们自己发出去的形状 ──
   const large = profile.models[0].reasoningEfforts as Record<string, string | null>;
@@ -487,11 +486,22 @@ console.log("provider profile（期望值手写）");
   );
 
   const anthropic = toProviderProfile(SPECS, { baseUrl: GATEWAY, api: "anthropic-messages", apiKeyEnv: DEFAULT_API_KEY_ENV });
-  check("可配置方言 anthropic-messages：baseURL 到路由根（不拼 /v1）", anthropic.baseURL === GATEWAY, anthropic.baseURL);
-  check("anthropic-messages 的 profile 除 api/baseURL 外与手写快照一致", same(anthropic, { ...EXPECTED_PROFILE, api: "anthropic-messages", baseURL: GATEWAY }));
+  check(
+    "可配置方言 anthropic-messages：baseURL 到 /anthropic（pi-ai 的 Anthropic SDK 自己拼 /v1/messages）",
+    anthropic.baseURL === `${GATEWAY}/anthropic`,
+    anthropic.baseURL,
+  );
+  check(
+    "anthropic-messages 的 profile 除 api/baseURL 外与手写快照一致",
+    same(anthropic, { ...EXPECTED_PROFILE, api: "anthropic-messages", baseURL: `${GATEWAY}/anthropic` }),
+  );
 
-  check("endpointFor：openai-completions 拼 /v1、末尾斜杠不重复", endpointFor("http://x:6450/", "openai-completions") === "http://x:6450/v1");
-  check("endpointFor：anthropic-messages 只去末尾斜杠", endpointFor("http://x:6450/", "anthropic-messages") === "http://x:6450");
+  check(
+    "endpointFor：openai-responses / openai-completions 拼 /openai/v1、末尾斜杠不重复",
+    endpointFor("http://x:6450/", "openai-responses") === "http://x:6450/openai/v1" &&
+      endpointFor("http://x:6450/", "openai-completions") === "http://x:6450/openai/v1",
+  );
+  check("endpointFor：anthropic-messages 到 /anthropic（不重复斜杠）", endpointFor("http://x:6450/", "anthropic-messages") === "http://x:6450/anthropic");
 }
 
 // ── 2. provider 形状校验（旧形态 agent 没有 isVolatilePath 时的替身）─────────
@@ -500,7 +510,12 @@ console.log("validateProviderProfile");
 
 const badProfile = (patch: Record<string, unknown>): unknown => ({ ...EXPECTED_PROFILE, models: [{ ...EXPECTED_PROFILE.models[0], ...patch }] });
 check("合法 profile 通过（reasoningEfforts 是 dict 形态）", validateProviderProfile(EXPECTED_PROFILE) === null);
-check("未知方言被拒（提示支持的两个）", (validateProviderProfile({ ...EXPECTED_PROFILE, api: "carrier-pigeon" }) ?? "").includes("is not one of openai-completions, anthropic-messages"));
+check(
+  "未知方言被拒（提示支持的三个）",
+  (validateProviderProfile({ ...EXPECTED_PROFILE, api: "carrier-pigeon" }) ?? "").includes(
+    "is not one of openai-responses, openai-completions, anthropic-messages",
+  ),
+);
 check("空 models 数组被拒（空清单绝不写进配置）", (validateProviderProfile({ ...EXPECTED_PROFILE, models: [] }) ?? "").includes("non-empty array"));
 check("缺 apiKeyEnv 被拒", (validateProviderProfile({ ...EXPECTED_PROFILE, apiKeyEnv: "" }) ?? "").includes("apiKeyEnv"));
 check("非 http(s) baseURL 被拒", (validateProviderProfile({ ...EXPECTED_PROFILE, baseURL: "file:///tmp/x" }) ?? "").includes("http(s) URL"));
@@ -753,7 +768,7 @@ console.log("旧形态 + 坏配置：拒绝而不是写坏");
   );
   check("不支持的方言：apply 失败", report.ok === false);
   check("不支持的方言：replace 一次都没调", host.calls.replace === 0);
-  check("不支持的方言：错误里点名支持的两个方言", !report.ok && report.error.includes("is not one of openai-completions, anthropic-messages"), report.ok ? "" : report.error);
+  check("不支持的方言：错误里点名支持的三个方言", !report.ok && report.error.includes("is not one of openai-responses, openai-completions, anthropic-messages"), report.ok ? "" : report.error);
   check("不支持的方言：settings 里没有 agentfacade", routesOf(host)["agentfacade"] === undefined);
 }
 
@@ -903,6 +918,194 @@ console.log("cordis effect 约定");
   check("apply 真的写了一次", host.writes.length === 1, JSON.stringify(host.writes));
 }
 
+// ── 8b. 启动写入顺序：volatile 先注册，settings 持久化在 apply 返回后 ─────────
+//
+// 实测真启动：dsh 的 configEditor.edit → reconcileProfilePatches 会无条件 await loader.await()；
+// 我们的 apply fiber 还在 LOADING 时 loader.await() 等的就是它自己 → 在 apply 里 await
+// settings.mutate 必死锁。所以启动路径必须先走 llm-pi-ai 的 loader/volatile-update
+// （entry.update 只改 volatile config，不碰 loader.await），让首个请求前路由就位；
+// 持久化写放到 apply 返回后，state.ready 等它。
+
+console.log("\n启动写入顺序（volatile 先注册，settings 持久化在 apply 返回后）");
+
+{
+  const host = modernHost();
+  const loader = stagedLoader(host);
+  const { settings, release } = deferredMutateSettings(host);
+  const ctx = { settings, get: (name: string) => (name === "loader" ? loader.loader : undefined) };
+  const state = createState();
+  const feed = captureFetch(() => jsonResponse(SEEDED));
+  const applying = apply(ctx, configWith(feed.fetchImpl, { home: tempHome(), timers: fakeClock().timers }), state);
+  const outcome = await Promise.race([
+    applying.then(() => "resolved"),
+    new Promise<string>((resolve) => setTimeout(() => resolve("hung"), 100)),
+  ]);
+  check("apply 在持久化写被 loader.await 卡住时仍返回（不 deadlock）", outcome === "resolved", outcome);
+
+  const config = loader.entry.options.config as { providers?: Record<string, unknown>; agentDefaultModel?: unknown };
+  const staged = config.providers?.agentfacade as PiAiProviderProfile | undefined;
+  check(
+    "返回前 provider 已写进 llm-pi-ai 的 volatile 配置（首请求前路由就绪）",
+    loader.updates() === 1 && same(staged, EXPECTED_APPLIED_PROFILE),
+    JSON.stringify({ updates: loader.updates(), staged }),
+  );
+  check(
+    "volatile 合并保留已有路由与其它键",
+    same(config.providers?.buddy, EXISTING_SECTION.providers.buddy) && same(config.agentDefaultModel, EXISTING_SECTION.agentDefaultModel),
+    JSON.stringify(config),
+  );
+  check("apply 返回时持久化还没写 settings", host.writes.length === 0, JSON.stringify(host.writes));
+  check("state.ready 是等待持久化的 promise", typeof state.ready?.then === "function");
+
+  release();
+  await applying;
+  if (state.ready !== null) await state.ready;
+  check(
+    "持久化只写一次，用重读后的 revision=2（没有冲突重试）",
+    host.writes.length === 1 && host.writes[0].revision === 2 && host.calls.mutate === 1,
+    JSON.stringify({ writes: host.writes, calls: host.calls }),
+  );
+  check(
+    "后台写完成后 state.report 是真实写路径",
+    state.report?.ok === true && state.report.writePath === "mutate+revision",
+    JSON.stringify(state.report),
+  );
+}
+
+{
+  const host = modernHost();
+  const loader = stagedLoader(host);
+  host.beforeNextWrite(() => {
+    throw new Error("disk full");
+  });
+  const state = createState();
+  const feed = captureFetch(() => jsonResponse(SEEDED));
+  await apply(
+    { settings: host.settings, get: (name: string) => (name === "loader" ? loader.loader : undefined) },
+    configWith(feed.fetchImpl, { home: tempHome(), timers: fakeClock().timers }),
+    state,
+  );
+  check(
+    "持久化失败前 apply 已按 volatile 路径成功返回",
+    state.report?.ok === true && state.report.writePath === "volatile",
+    JSON.stringify(state.report),
+  );
+  if (state.ready !== null) await state.ready;
+  check(
+    "后台持久化失败写回 state.report / lastError（不产生未处理异常）",
+    state.report !== null && !state.report.ok && state.report.error.includes("disk full") && (state.lastError ?? "").includes("disk full"),
+    JSON.stringify({ report: state.report, lastError: state.lastError }),
+  );
+}
+
+// ── 14b. 启动顺序：llm-pi-ai 的 settings 条目晚于本插件 ACTIVE ─────────────
+//
+// dsh 真启动时所有插件并发激活，settings.describe() 只返回 fiber.state === ACTIVE 的条目。
+// 本插件只 inject ["settings"]，会在 llm-pi-ai（inject ["llm"]）还处于加载态时就先跑，
+// describe() 里没有 providers 条目 → 老实现直接把这次启动判失败，provider 永远不注册。
+// 启动路径必须等 settings/document-updated 事件，而不是当场失败。
+
+console.log("\nsettings 条目晚到时启动等待（dsh 真启动顺序）");
+
+{
+  const host = modernHost();
+  let ready = false;
+  const delayed = new Proxy(host.settings, {
+    get(target, prop) {
+      if (prop === "describe") {
+        return (options?: { redactSecrets?: boolean }) => {
+          const descriptors = target.describe(options);
+          return ready ? descriptors : descriptors.filter((descriptor) => descriptor.ns !== "llm-pi-ai");
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const hooks: Array<{ name: string; listener: (...args: any[]) => unknown }> = [];
+  const ctx = {
+    settings: delayed,
+    on(name: string, listener: (...args: any[]) => unknown) {
+      hooks.push({ name, listener });
+      return () => {};
+    },
+  };
+  const state = createState();
+  const feed = captureFetch(() => jsonResponse(SEEDED));
+  const pending = apply(ctx, configWith(feed.fetchImpl, { home: tempHome(), timers: fakeClock().timers }), state);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  check(
+    "llm-pi-ai 还没 ACTIVE 时 apply 在等：不写配置、不拉网关",
+    host.writes.length === 0 && feed.urls.length === 0,
+    JSON.stringify({ writes: host.writes.length, urls: feed.urls }),
+  );
+  const readyHook = hooks.find((hook) => hook.name === "settings/document-updated");
+  check(
+    "apply 订阅了 settings/document-updated",
+    readyHook !== undefined,
+    JSON.stringify(hooks.map((hook) => hook.name)),
+  );
+  ready = true;
+  readyHook?.listener("llm-pi-ai", 0);
+  await pending;
+  check(
+    "条目就绪后 apply 完成并写入 provider",
+    state.report !== null && state.report.ok && host.writes.length === 1,
+    JSON.stringify(state.report),
+  );
+}
+
+{
+  const host = modernHost();
+  const neverReady = new Proxy(host.settings, {
+    get(target, prop) {
+      if (prop === "describe") {
+        return () => target.describe().filter((descriptor) => descriptor.ns !== "llm-pi-ai");
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const state = createState();
+  const feed = captureFetch(() => jsonResponse(SEEDED));
+  await apply(
+    { settings: neverReady, on: () => () => {} },
+    configWith(feed.fetchImpl, { home: tempHome(), settingsReadyTimeoutMs: 20, timers: fakeClock().timers }),
+    state,
+  );
+  check(
+    "等不到 llm-pi-ai 条目：超时后报原来那句错、不挂死",
+    state.report !== null && !state.report.ok && state.report.error.includes("llm-pi-ai") && host.writes.length === 0 && feed.urls.length === 0,
+    JSON.stringify(state.report),
+  );
+}
+
+{
+  // cordis 的 ctx 是反射代理：读一个没有 inject 的属性会直接抛
+  // `cannot get property "signal" without inject`（真启动里实测）。本插件只 inject settings，
+  // 不能去读 ctx.signal；没有 signal 服务也得把模型注册完。
+  const host = modernHost();
+  const base = { settings: host.settings, on: () => () => {} };
+  const cordisLike = new Proxy(base, {
+    get(target, prop) {
+      if (prop === "signal") throw new Error('cannot get property "signal" without inject');
+      return Reflect.get(target, prop, target);
+    },
+  });
+  const state = createState();
+  const feed = captureFetch(() => jsonResponse(SEEDED));
+  await apply(
+    cordisLike,
+    configWith(feed.fetchImpl, { home: tempHome(), timers: fakeClock().timers }),
+    state,
+  );
+  check(
+    "ctx 读 signal 会抛错（cordis 真代理）时 apply 仍然完成并写入 provider",
+    state.report !== null && state.report.ok && host.writes.length === 1 && feed.urls.length === 1,
+    JSON.stringify(state.report),
+  );
+}
+
 // ── 15. 密钥、只拉不写与轮询 ─────────────────────────────────────────────
 console.log("\n密钥、只拉不写与轮询（注塑 fetch / 假时钟，全部离线）");
 
@@ -968,6 +1171,52 @@ function fakeClock(): FakeClock {
 
 function modernHost(): FakeHost {
   return makeHost(descriptorsFor(EXISTING_SECTION), { mutate: "revision", isVolatilePath: () => true, givesRevision: true });
+}
+interface FakeLoaderEntry {
+  options: { id: string; config: Record<string, unknown> };
+  update(options: Record<string, unknown>): Promise<void>;
+}
+
+/** 假 loader：llm-pi-ai 条目 + 只接受 volatile config 的 entry.update（真实 cordis 的同步路径） */
+function stagedLoader(host: FakeHost, initial: Record<string, unknown> = structuredClone(EXISTING_SECTION), ns = "llm-pi-ai") {
+  let updates = 0;
+  const ordinary = (config: Record<string, unknown>): string =>
+    JSON.stringify(Object.fromEntries(Object.entries(config).filter(([key]) => key !== "providers")));
+  const entry: FakeLoaderEntry = {
+    options: { id: ns, config: structuredClone(initial) },
+    async update(options) {
+      updates++;
+      const keys = Object.keys(options);
+      if (keys.length !== 1 || keys[0] !== "config") throw new Error(`entry.update expected only config, got: ${keys.join(",")}`);
+      const next = structuredClone(options.config) as Record<string, unknown>;
+      if (ordinary(entry.options.config) !== ordinary(next)) throw new Error("entry.update changed non-volatile config");
+      entry.options.config = next;
+      // 真实 settings.describe 的 revision 把 entry.options.config 算进 raw；这里等价地 bump
+      host.bumpAll();
+    },
+  };
+  return { entry, loader: { entries: () => [entry] }, updates: () => updates };
+}
+
+/** 假 settings.mutate 等到测试 release 后才完成，模拟真实 configEditor.edit 等 loader.await() 的时序 */
+function deferredMutateSettings(host: FakeHost): { settings: SettingsHost; release: () => void } {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const original = host.settings.mutate;
+  const proxy = new Proxy(host.settings as unknown as Record<PropertyKey, unknown>, {
+    get(target, prop) {
+      if (prop === "mutate") {
+        async function mutate(ns: string, ops: readonly SettingsPathOp[], expectedRevision?: number): Promise<void> {
+          await gate;
+          await original!(ns, ops, expectedRevision);
+        }
+        return mutate;
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { settings: proxy as unknown as SettingsHost, release };
 }
 
 {
@@ -1103,12 +1352,15 @@ function modernHost(): FakeHost {
     listener: DshRequestHeadersListener;
     options?: { global?: boolean; prepend?: boolean };
   }
-  function hookCtx(): { ctx: DshEventHost; hooks: RecordedHook[] } {
+  type BroadEventHost = {
+    on: (name: string, listener: (...args: any[]) => unknown, options?: { global?: boolean; prepend?: boolean }) => unknown;
+  };
+  function hookCtx(): { ctx: BroadEventHost; hooks: RecordedHook[] } {
     const hooks: RecordedHook[] = [];
     return {
       ctx: {
         on(name, listener, options) {
-          hooks.push({ name, listener, options });
+          hooks.push({ name, listener: listener as DshRequestHeadersListener, options });
           return undefined;
         },
       },
@@ -1256,6 +1508,42 @@ function modernHost(): FakeHost {
 		JSON.stringify([...out.entries()]),
 	);
 }
+}
+
+// ── config.json 的 api ───────────────────────────────────────────────────────
+console.log("");
+console.log("config.json 的 api（协议解析）");
+
+{
+  const seed = (body: unknown): string => {
+    const home = tempHome();
+    seedConfigAt(home, "agentfacade", JSON.stringify(body));
+    return home;
+  };
+  const host = makeHost(descriptorsFor(EXISTING_SECTION), { mutate: "revision", replace: "revision", isVolatilePath: () => true, givesRevision: true });
+  const state = createState();
+  const report = await syncNow(
+    { settings: host.settings },
+    configWith(captureFetch(() => jsonResponse(SEEDED)).fetchImpl, { home: seed({ api: "anthropic-messages" }) }),
+    state,
+  );
+  const profile = routesOf(host)["agentfacade"] as PiAiProviderProfile | undefined;
+  check(
+    "config.json api=anthropic-messages → profile api/baseURL 切到 anthropic",
+    report.ok === true && profile?.api === "anthropic-messages" && profile.baseURL === `${GATEWAY}/anthropic`,
+    JSON.stringify({ report, profile }),
+  );
+  const badHost = makeHost(descriptorsFor(EXISTING_SECTION), { mutate: "revision", replace: "revision", isVolatilePath: () => true, givesRevision: true });
+  const badReport = await syncNow(
+    { settings: badHost.settings },
+    configWith(captureFetch(() => jsonResponse(SEEDED)).fetchImpl, { home: seed({ api: "carrier-pigeon" }) }),
+    createState(),
+  );
+  check(
+    "config.json api 写错 → apply 失败点名 api、一次都不写",
+    badReport.ok === false && badReport.error.includes("api") && badHost.writes.length === 0,
+    JSON.stringify(badReport),
+  );
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

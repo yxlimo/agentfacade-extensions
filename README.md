@@ -114,3 +114,16 @@ PI_FACADE_REFRESH_MS / OPENCODE_FACADE_REFRESH_MS / DSH_FACADE_REFRESH_MS
 FACADE_REFRESH_MS
 config.json 里的 { "refreshMs": 600000 }
 ```
+
+## MCP 与 Web 工具
+
+这个插件还会把网关上配好的 MCP 服务器同步进你正在用的 agent，并提供 web 搜索/抓取工具替代。两项功能各自独立开关，任一项写错只警告并关掉该功能，不影响模型同步。
+
+- **MCP 服务器自动同步**：插件周期性拉取网关的 MCP 清单，新增的自动注册、消失的自动卸载、内容变了的自动更新；清单为空表示卸载本插件管过的全部服务器，拉取失败则保持现状。服务器实际连接走网关的 `/mcp/<服务器 id>`；网关开启鉴权时插件自动带上密钥。
+- **Web 搜索/抓取**：搜索与网页抓取由网关完成，插件只是把当前 agent 里对应的工具接过去。pi 里注册为 `web_search`/`web_fetch` 工具；OpenCode 里覆盖同名的内置 `websearch`/`webfetch` 工具；DeepSeek Harness 里注册为 web provider 并选为当前项。各宿主的调用方式见它们各自的工具说明。
+
+开关：`~/.config/agentfacade/config.json` 顶层的 `"mcp"` / `"web"` 布尔字段，宿主自己的插件选项（同名 `mcp` / `web` 字段）优先级更高。两者都没写时，pi 默认开启，OpenCode 与 DeepSeek Harness 默认关闭——后两者要手动把开关设为 `true` 才启用。写错的值（不是布尔）会警告并禁用对应功能。
+
+```json
+{ "gateway": "http://127.0.0.1:6450", "mcp": true, "web": false }
+```

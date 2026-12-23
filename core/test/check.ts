@@ -2187,5 +2187,412 @@ console.log("core 的归属规则（禁用词扫描）");
 }
 
 console.log("");
+// ── features / mcp / web（实现单并行交付的新契约） ─────────────────────────
+// 为什么动态 import：实现尚未落地时整份 core 自检必须还能跑完并把「缺模块」
+// 报成红，而不是在 import 阶段崩掉、连既有 222 条的证据都看不见。
+console.log("");
+console.log("features / mcp / web 新契约（动态导入；缺模块即红）");
+
+async function dynImport(spec: string): Promise<Record<string, any> | null> {
+  try {
+    return (await import(spec)) as Record<string, any>;
+  } catch {
+    return null;
+  }
+}
+function seedFacadeConfig(home: string, body: string): string {
+  const dir = path.join(home, ".config", "agentfacade");
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, "config.json");
+  fs.writeFileSync(file, body);
+  return file;
+}
+function homeWithFacadeConfig(body: string): string {
+  const home = tempHome();
+  seedFacadeConfig(home, body);
+  return home;
+}
+function seedLegacyConfig(home: string, body: string): void {
+  const dir = path.join(home, ".config", "buddy-helper");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "config.json"), body);
+}
+function capFetchExt(respond: (url: string, init?: RequestInit) => Response | Promise<Response>) {
+  const calls: Array<{ url: string; method: string; headers: Record<string, string>; body?: unknown }> = [];
+  const impl = (async (input: unknown, init?: RequestInit) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    let body: unknown;
+    if (typeof init?.body === "string" && init.body !== "") {
+      try { body = JSON.parse(init.body); } catch { body = init.body; }
+    }
+    calls.push({ url: String(input), method: init?.method ?? "", headers, body });
+    return respond(String(input), init);
+  }) as unknown as typeof fetch;
+  return { impl, calls };
+}
+const MCP_ONE = { id: "srv-a", name: "Server A", endpoint: "/mcp/srv-a", transport: "streamable-http" };
+const MCP_TWO = { id: "srv-b", name: "Server B", endpoint: "/mcp/srv-b", transport: "streamable-http" };
+
+const features = await dynImport("../features.ts");
+{
+  if (!features || typeof features.resolveFeatureToggle !== "function") {
+    check("core/features 存在并导出 resolveFeatureToggle", false, features ? Object.keys(features).join(",") : "module missing");
+  } else {
+    const resolveFeatureToggle = features.resolveFeatureToggle as (o: any) => any;
+    const base = { name: "mcp", hostLabel: "pi", defaultEnabled: true };
+    check("features: hostValue=true > config > default（source=host）",
+      same(resolveFeatureToggle({ ...base, hostValue: true, home: seedFacadeConfig(tempHome(), JSON.stringify({ mcp: false })) }), { ok: true, enabled: true, source: "host" }));
+    check("features: hostValue=false > config true（source=host）",
+      same(resolveFeatureToggle({ ...base, hostValue: false, home: homeWithFacadeConfig(JSON.stringify({ mcp: true })) }), { ok: true, enabled: false, source: "host" }));
+    check("features: 无 hostValue → config.json 顶层 web=false（source=config）",
+      same(resolveFeatureToggle({ name: "web", hostLabel: "opencode", defaultEnabled: true, home: homeWithFacadeConfig(JSON.stringify({ web: false })) }), { ok: true, enabled: false, source: "config" }));
+    check("features: 无 hostValue 无 config 键 → defaultEnabled（source=default）",
+      same(resolveFeatureToggle({ ...base, home: homeWithFacadeConfig(JSON.stringify({ gateway: "http://x:6450" })) }), { ok: true, enabled: true, source: "default" }));
+    check("features: 配置文件缺失 → default",
+      same(resolveFeatureToggle({ ...base, defaultEnabled: false, home: tempHome() }), { ok: true, enabled: false, source: "default" }));
+    check("features: 只认标准路径，不读旧 buddy-helper 的 mcp 键",
+      same(resolveFeatureToggle({ ...base, home: (() => { const h = tempHome(); seedLegacyConfig(h, JSON.stringify({ mcp: false })); return h; })() }), { ok: true, enabled: true, source: "default" }));
+    const badField = resolveFeatureToggle({ ...base, home: homeWithFacadeConfig(JSON.stringify({ mcp: "yes" })) });
+    check("features: config 字段非 boolean → ok:false 且点名", badField.ok === false && badField.error.includes("mcp") && badField.error.includes("yes"), JSON.stringify(badField));
+    const badHost = resolveFeatureToggle({ ...base, hostValue: "on", home: tempHome() });
+    check("features: hostValue 非 boolean → ok:false（宿主传错是编程错误，不能静默当没配）", badHost.ok === false, JSON.stringify(badHost));
+    const badJson = resolveFeatureToggle({ ...base, home: homeWithFacadeConfig("{not json") });
+    check("features: config.json 坏 JSON → ok:false", badJson.ok === false && badJson.error.includes("config.json"), JSON.stringify(badJson));
+    check("features: name=web 与 mcp 各读各的键（互不串扰）",
+      same(resolveFeatureToggle({ name: "mcp", hostLabel: "dsh", defaultEnabled: false, home: homeWithFacadeConfig(JSON.stringify({ mcp: true, web: false })) }), { ok: true, enabled: true, source: "config" }));
+  }
+}
+
+// writeFacadeConfig 保留其他顶层字段：connect 只换 gateway，不许把 mcp/web/api 冲掉
+{
+  const home = tempHome();
+  const file = seedFacadeConfig(home, JSON.stringify({ gateway: "http://old.example:6450", api: "anthropic-messages", refreshMs: 60000, mcp: false, web: true, custom: { keep: 1 } }));
+  const written = writeFacadeConfig(home, "http://new.example:6450");
+  const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  check("writeFacadeConfig: 只换 gateway，api/refreshMs/mcp/web/自定义字段原样保留",
+    written.ok && same(parsed, { gateway: "http://new.example:6450", api: "anthropic-messages", refreshMs: 60000, mcp: false, web: true, custom: { keep: 1 } }),
+    JSON.stringify(parsed));
+  const home2 = tempHome();
+  const file2 = seedFacadeConfig(home2, "{broken");
+  const w2 = writeFacadeConfig(home2, "http://fresh.example:6450");
+  check("writeFacadeConfig: 坏 JSON 时写 {gateway} 一份干净的",
+    w2.ok && same(JSON.parse(fs.readFileSync(file2, "utf8")), { gateway: "http://fresh.example:6450" }),
+    fs.readFileSync(file2, "utf8"));
+}
+
+const mcp = await dynImport("../mcp.ts");
+{
+  if (!mcp || typeof mcp.fetchMcpServers !== "function") {
+    check("core/mcp 存在并导出 fetchMcpServers/assignMcpServerNames/createMcpSync/startMcpPolling", false, mcp ? Object.keys(mcp).join(",") : "module missing");
+  } else {
+    const { mcpServersUrl, mcpServerUrl, fetchMcpServers, assignMcpServerNames, createMcpSync, startMcpPolling } = mcp as any;
+    check("mcpServersUrl = gatewayUrl(gateway, /v1/mcp/servers)", mcpServersUrl("http://gw.example:6450") === "http://gw.example:6450/v1/mcp/servers", mcpServersUrl("http://gw.example:6450"));
+    check("mcpServersUrl: 网关带 query 时用 & 拼接", mcpServersUrl("http://gw.example:6450?token=abc") === "http://gw.example:6450/v1/mcp/servers?token=abc", mcpServersUrl("http://gw.example:6450?token=abc"));
+    check("mcpServerUrl: 网关根 + endpoint", mcpServerUrl("http://gw.example:6450", { endpoint: "/mcp/srv-a" }) === "http://gw.example:6450/mcp/srv-a");
+    check("mcpServerUrl: 网关带 query 时 & 拼接", mcpServerUrl("http://gw.example:6450?token=abc", { endpoint: "/mcp/srv-a" }) === "http://gw.example:6450/mcp/srv-a?token=abc", mcpServerUrl("http://gw.example:6450?token=abc", { endpoint: "/mcp/srv-a" }));
+
+    {
+      const cap = capFetchExt(() => jsonResponse({ object: "list", data: [MCP_TWO, MCP_ONE] }));
+      const r = await fetchMcpServers("http://gw.example:6450", { fetchImpl: cap.impl, apiKey: "k1" });
+      check("fetchMcpServers 成功：逐字返回四字段（顺序按网关原样）", same(r, { ok: true, servers: [MCP_TWO, MCP_ONE] }), JSON.stringify(r));
+      check("fetchMcpServers 请求：GET + accept + Bearer + 路径逐字",
+        same(cap.calls, [{ url: "http://gw.example:6450/v1/mcp/servers", method: "GET", headers: { accept: "application/json", authorization: "Bearer k1" } }]), JSON.stringify(cap.calls));
+    }
+    {
+      const cap = capFetchExt(() => jsonResponse({ object: "list", data: [] }));
+      const r = await fetchMcpServers("http://gw.example:6450", { fetchImpl: cap.impl });
+      check("fetchMcpServers: 空 data 合法返回 []（有效空列表要能卸载全部）", same(r, { ok: true, servers: [] }), JSON.stringify(r));
+      check("fetchMcpServers: 无 key 不带 authorization", same(cap.calls[0]?.headers, { accept: "application/json" }), JSON.stringify(cap.calls));
+    }
+    const invalidBodies: Array<[string, unknown]> = [
+      ["顶层非 object", "hello"],
+      ["顶层是数组", [MCP_ONE]],
+      ["data 非数组", { data: {} }],
+      ["条目缺 id", { data: [{ name: "A", endpoint: "/mcp/a", transport: "streamable-http" }] }],
+      ["id 空串", { data: [{ id: "", name: "A", endpoint: "/mcp/a", transport: "streamable-http" }] }],
+      ["id 非 string", { data: [{ id: 7, name: "A", endpoint: "/mcp/a", transport: "streamable-http" }] }],
+      ["name 非 string", { data: [{ id: "a", name: 3, endpoint: "/mcp/a", transport: "streamable-http" }] }],
+      ["endpoint 不以 / 开头", { data: [{ id: "a", name: "A", endpoint: "mcp/a", transport: "streamable-http" }] }],
+      ["endpoint 非 string", { data: [{ id: "a", name: "A", endpoint: 9, transport: "streamable-http" }] }],
+      ["transport 不是 streamable-http", { data: [{ id: "a", name: "A", endpoint: "/mcp/a", transport: "sse" }] }],
+      ["第二条坏也要定位到位置", { data: [MCP_ONE, { id: "b", name: "B", endpoint: "/mcp/b", transport: "sse" }] }],
+    ];
+    for (const [label, body] of invalidBodies) {
+      const cap = capFetchExt(() => jsonResponse(body));
+      const r = await fetchMcpServers("http://gw.example:6450", { fetchImpl: cap.impl });
+      check(`fetchMcpServers 畸形（${label}）→ ok:false 含 invalid MCP server list`,
+        r.ok === false && r.cancelled === false && r.error.includes("invalid MCP server list"), JSON.stringify(r));
+    }
+    {
+      const cap = capFetchExt(() => jsonResponse({ data: [MCP_ONE, { id: "b", name: "B", endpoint: "/mcp/b", transport: "sse" }] }));
+      const r = await fetchMcpServers("http://gw.example:6450", { fetchImpl: cap.impl });
+      check("fetchMcpServers 畸形定位含条目位置（index/id）", !r.ok && /1|srv-b|"b"|data\[1\]/.test(r.error), JSON.stringify(r));
+    }
+    {
+      const r = await fetchMcpServers("http://gw.example:6450", { fetchImpl: capFetchExt(() => new Response("<html>nope</html>", { status: 200 })).impl });
+      check("fetchMcpServers 非 JSON 响应体 → ok:false invalid", !r.ok && r.error.includes("invalid"), JSON.stringify(r));
+      const r500 = await fetchMcpServers("http://gw.example:6450", { fetchImpl: capFetchExt(() => jsonResponse({ e: 1 }, 500)).impl });
+      check("fetchMcpServers HTTP 500 → ok:false 含状态", !r500.ok && r500.error.includes("500"), JSON.stringify(r500));
+      const rDown = await fetchMcpServers("http://gw.example:6450", { fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as unknown as typeof fetch });
+      check("fetchMcpServers 不可达 → unreachable 风格", !rDown.ok && rDown.cancelled === false && rDown.error.includes("unreachable"), JSON.stringify(rDown));
+      const rTo = await fetchMcpServers("http://gw.example:6450", { timeoutMs: 120, fetchImpl: hangFetch });
+      check("fetchMcpServers 超时 → timed out", !rTo.ok && rTo.error.includes("timed out"), JSON.stringify(rTo));
+      const c = new AbortController(); c.abort();
+      const rC = await fetchMcpServers("http://gw.example:6450", { signal: c.signal, fetchImpl: hangFetch });
+      check("fetchMcpServers 预取消 → cancelled:true", !rC.ok && rC.cancelled === true, JSON.stringify(rC));
+    }
+    // assignMcpServerNames
+    check("assignMcpServerNames: 按 id 排序",
+      same(assignMcpServerNames([MCP_TWO, MCP_ONE]).map((s: any) => s.id), ["srv-a", "srv-b"]));
+    check("assignMcpServerNames: 非法字符→_、空名→mcp、超长截断 32",
+      same(assignMcpServerNames([
+        { id: "a", name: "has space/slash!", endpoint: "/mcp/a", transport: "streamable-http" },
+        { id: "b", name: "", endpoint: "/mcp/b", transport: "streamable-http" },
+        { id: "c", name: "x".repeat(40), endpoint: "/mcp/c", transport: "streamable-http" },
+      ]).map((s: any) => s.hostName),
+      ["has_space_slash_", "mcp", "x".repeat(32)]),
+      JSON.stringify(assignMcpServerNames([{ id: "a", name: "has space/slash!", endpoint: "/mcp/a", transport: "streamable-http" }])));
+    check("assignMcpServerNames: 冲突大小写不敏感且 - 与 _ 等价 → _2/_3",
+      same(assignMcpServerNames([
+        { id: "a", name: "My-Server", endpoint: "/mcp/a", transport: "streamable-http" },
+        { id: "b", name: "my_server", endpoint: "/mcp/b", transport: "streamable-http" },
+        { id: "c", name: "MY-SERVER", endpoint: "/mcp/c", transport: "streamable-http" },
+      ]).map((s: any) => s.hostName),
+      ["My-Server", "my_server_2", "MY-SERVER_3"]),
+      JSON.stringify(assignMcpServerNames([
+        { id: "a", name: "My-Server", endpoint: "/mcp/a", transport: "streamable-http" },
+        { id: "b", name: "my_server", endpoint: "/mcp/b", transport: "streamable-http" },
+      ])));
+    check("assignMcpServerNames: 冲突后缀截断到 32",
+      assignMcpServerNames([
+        { id: "a", name: "y".repeat(32), endpoint: "/mcp/a", transport: "streamable-http" },
+        { id: "b", name: "Y".repeat(32), endpoint: "/mcp/b", transport: "streamable-http" },
+      ]).every((s: any) => s.hostName.length === 32) &&
+      assignMcpServerNames([
+        { id: "a", name: "y".repeat(32), endpoint: "/mcp/a", transport: "streamable-http" },
+        { id: "b", name: "Y".repeat(32), endpoint: "/mcp/b", transport: "streamable-http" },
+      ])[1].hostName.endsWith("_2"),
+      JSON.stringify(assignMcpServerNames([
+        { id: "a", name: "y".repeat(32), endpoint: "/mcp/a", transport: "streamable-http" },
+        { id: "b", name: "Y".repeat(32), endpoint: "/mcp/b", transport: "streamable-http" },
+      ]).map((s: any) => s.hostName)));
+    check("assignMcpServerNames: 确定性（同输入两次逐字相同）",
+      same(assignMcpServerNames([MCP_TWO, MCP_ONE]), assignMcpServerNames([MCP_TWO, MCP_ONE])));
+
+    // createMcpSync
+    {
+      let gateway: any = { ok: true, gateway: "http://gw.example:6450", from: "test" };
+      let list: any = { ok: true, servers: [MCP_TWO, MCP_ONE] };
+      let fetchCount = 0;
+      const applied: any[] = [];
+      const logs: string[] = [];
+      let failApply = false;
+      const sync = createMcpSync({
+        resolveGateway: () => gateway,
+        fetchOptions: { fetchImpl: (async () => { fetchCount++; return jsonResponse(list.ok ? { data: list.servers } : {}); }) as unknown as typeof fetch },
+        apply: (servers: any) => { if (failApply) throw new Error("apply boom"); applied.push(servers); },
+        log: (m: string) => logs.push(m),
+      });
+      const r1 = await sync.refresh();
+      check("createMcpSync 首次成功必 apply（排序后）且 log synced: N",
+        r1.ok === true && r1.changed === true && applied.length === 1 && logs[0] === "MCP servers synced: 2",
+        JSON.stringify({ r1, applied: applied.length, logs }));
+      check("createMcpSync applied 暴露已应用列表（按 id 排序的四字段）", same(sync.applied, [MCP_ONE, MCP_TWO]), JSON.stringify(sync.applied));
+      list = { ok: true, servers: [MCP_ONE, MCP_TWO] }; // 重排
+      const r2 = await sync.refresh();
+      check("createMcpSync: 仅重排不算变化（不 apply 不 log）", r2.ok && r2.changed === false && applied.length === 1 && logs.length === 1, JSON.stringify({ r2, logs }));
+      const MCP_TWO_CHANGED = { ...MCP_TWO, name: "Server B2" };
+      list = { ok: true, servers: [MCP_ONE, MCP_TWO_CHANGED] };
+      const r3 = await sync.refresh();
+      check("createMcpSync: 同 id 内容变 → added 与 removed 都含该 id",
+        r3.ok && r3.changed === true && applied.length === 2 && logs[1] === "MCP servers changed: added srv-b; removed srv-b",
+        JSON.stringify({ r3, logs }));
+      list = { ok: true, servers: [MCP_TWO_CHANGED] };
+      const r4 = await sync.refresh();
+      check("createMcpSync: 删除 → log removed，added=none", r4.ok && logs[2] === "MCP servers changed: added none; removed srv-a", JSON.stringify(logs));
+      list = { ok: true, servers: [] };
+      const r5 = await sync.refresh();
+      check("createMcpSync: 有效空列表是变化（applied 变空）", r5.ok && r5.changed === true && same(sync.applied, []) && logs[3] === "MCP servers changed: added none; removed srv-b", JSON.stringify({ r5, logs, applied: sync.applied }));
+      const beforeLogs = logs.length; const beforeApplied = applied.length;
+      list = { ok: true, servers: [{ id: "x", name: "X", endpoint: "/mcp/x", transport: "bad" }] };
+      const r6 = await sync.refresh();
+      check("createMcpSync: fetch 无效不调 apply、保留 applied、不 log 成功行", !r6.ok && applied.length === beforeApplied && same(sync.applied, []) && logs.length === beforeLogs, JSON.stringify(r6));
+      gateway = { ok: false, error: "bad gateway addr" };
+      const r7 = await sync.refresh();
+      check("createMcpSync: resolveGateway 失败不 fetch 不 apply", !r7.ok && applied.length === beforeApplied, JSON.stringify(r7));
+      gateway = { ok: true, gateway: "http://gw.example:6450", from: "test" };
+      list = { ok: true, servers: [MCP_ONE] };
+      failApply = true;
+      const r8 = await sync.refresh();
+      check("createMcpSync: apply 抛错 → ok:false 且不算 applied（下次重试）", !r8.ok && same(sync.applied, []), JSON.stringify({ r8, applied: sync.applied }));
+      failApply = false;
+      const r9 = await sync.refresh();
+      check("createMcpSync: apply 失败后重试成功才更新 applied", r9.ok && r9.changed === true && same(sync.applied, [MCP_ONE]), JSON.stringify({ r9, applied: sync.applied }));
+      check("createMcpSync: 每次 refresh 重新 resolve+fetch（fetchCount 随 refresh 增长）", fetchCount >= 7, String(fetchCount));
+    }
+    // startMcpPolling
+    {
+      const clock = manualTimers();
+      const logs: string[] = [];
+      let mode: any = { ok: true, changed: false, servers: [] };
+      let refreshes = 0;
+      const fakeSync = { applied: [], refresh: async () => { refreshes++; return mode; } };
+      const poller = startMcpPolling({ prefix: "PI", sync: fakeSync, log: (m: string) => logs.push(m), env: {}, home: tempHome(), refreshMs: 60000, timers: clock.timers });
+      poller.start();
+      check("startMcpPolling: start 后挂一个定时器、间隔 60000、running", clock.pendingCount() === 1 && clock.calls[0]?.ms === 60000 && poller.running === true, JSON.stringify(clock.calls));
+      mode = { ok: false, cancelled: false, error: "gw down" };
+      clock.runNext(); await flush();
+      clock.runNext(); await flush();
+      check("startMcpPolling: 连续相同失败只 log 一次（MCP sync failed: <error>）", same(logs, ["MCP sync failed: gw down"]), JSON.stringify(logs));
+      check("startMcpPolling: 失败后照排下一轮", clock.pendingCount() === 1);
+      mode = { ok: false, cancelled: true, error: "cancelled" };
+      clock.runNext(); await flush();
+      check("startMcpPolling: 取消失败不 log", logs.length === 1, JSON.stringify(logs));
+      mode = { ok: true, changed: false, servers: [] };
+      clock.runNext(); await flush();
+      mode = { ok: false, cancelled: false, error: "gw down" };
+      clock.runNext(); await flush();
+      check("startMcpPolling: 成功后重置去重（同错再 log）", same(logs, ["MCP sync failed: gw down", "MCP sync failed: gw down"]), JSON.stringify(logs));
+      check("startMcpPolling: tick 调 sync.refresh", refreshes >= 5, String(refreshes));
+      poller.stop();
+      check("startMcpPolling: stop 后 running=false", poller.running === false);
+      const n = refreshes;
+      clock.runNext(); await flush();
+      check("startMcpPolling: stop 后不再 refresh", refreshes === n, `${refreshes} vs ${n}`);
+    }
+  }
+}
+
+const web = await dynImport("../web.ts");
+{
+  if (!web || typeof web.searchWeb !== "function" || typeof web.fetchWeb !== "function") {
+    check("core/web 存在并导出 searchWeb/fetchWeb/formatWebSearch/formatWebFetch", false, web ? Object.keys(web).join(",") : "module missing");
+  } else {
+    const { DEFAULT_WEB_TIMEOUT_MS, webSearchUrl, webFetchUrl, searchWeb, fetchWeb, formatWebSearch, formatWebFetch } = web as any;
+    check("web: DEFAULT_WEB_TIMEOUT_MS = 125000", DEFAULT_WEB_TIMEOUT_MS === 125000, String(DEFAULT_WEB_TIMEOUT_MS));
+    check("webSearchUrl/webFetchUrl 逐字", webSearchUrl("http://gw.example:6450") === "http://gw.example:6450/v1/web/search" && webFetchUrl("http://gw.example:6450") === "http://gw.example:6450/v1/web/fetch");
+    check("web url 网关带 query 时 & 拼接", webSearchUrl("http://gw.example:6450?token=abc") === "http://gw.example:6450/v1/web/search?token=abc", webSearchUrl("http://gw.example:6450?token=abc"));
+
+    const SEARCH_VALUE = {
+      responseId: "resp-1", fetchId: null,
+      queries: [
+        { query: "alpha", answer: "Alpha answer", error: null, providers: ["p1"], results: [{ title: "Alpha Site", url: "https://alpha.example/", snippet: "alpha snippet" }] },
+        { query: "beta", answer: "", error: "beta failed", results: [{ title: "", url: "https://beta.example/", snippet: "" }] },
+      ],
+    };
+    {
+      const cap = capFetchExt(() => jsonResponse(SEARCH_VALUE));
+      const r = await searchWeb("http://gw.example:6450", { queries: ["alpha", "beta"], numResults: 3 }, { fetchImpl: cap.impl, apiKey: "k9" });
+      check("searchWeb 成功：严格归一化（providers 缺省归 []，fetchId=null）",
+        same(r, { ok: true, value: { responseId: "resp-1", fetchId: null, queries: [
+          { query: "alpha", answer: "Alpha answer", error: null, providers: ["p1"], results: [{ title: "Alpha Site", url: "https://alpha.example/", snippet: "alpha snippet" }] },
+          { query: "beta", answer: "", error: "beta failed", providers: [], results: [{ title: "", url: "https://beta.example/", snippet: "" }] },
+        ] } }), JSON.stringify(r));
+      check("searchWeb 请求：POST 只含传入字段 + accept/content-type json + Bearer",
+        same(cap.calls, [{ url: "http://gw.example:6450/v1/web/search", method: "POST", headers: { accept: "application/json", "content-type": "application/json", authorization: "Bearer k9" }, body: { queries: ["alpha", "beta"], numResults: 3 } }]),
+        JSON.stringify(cap.calls));
+    }
+    const FETCH_VALUE = {
+      responseId: "resp-2",
+      urls: [
+        { url: "https://a.example/", title: "Page A", content: "hello a", error: null, mimeType: "text/html", status: 200, duration: 42 },
+        { url: "https://b.example/", title: "", content: "", error: "fetch blew up" },
+      ],
+    };
+    {
+      const cap = capFetchExt(() => jsonResponse(FETCH_VALUE));
+      const r = await fetchWeb("http://gw.example:6450", { urls: ["https://a.example/", "https://b.example/"] }, { fetchImpl: cap.impl });
+      check("fetchWeb 成功：逐项归一化（可选字段透传/缺省不编造）", same(r, { ok: true, value: FETCH_VALUE }), JSON.stringify(r));
+      check("fetchWeb 请求：POST body 只含传入字段、无 key 不带 authorization",
+        cap.calls[0]?.method === "POST" && same(cap.calls[0]?.body, { urls: ["https://a.example/", "https://b.example/"] }) && !("authorization" in (cap.calls[0]?.headers ?? {})),
+        JSON.stringify(cap.calls));
+    }
+    // 错误 envelope 与畸形
+    {
+      const cap = capFetchExt(() => jsonResponse({ error: { type: "gateway_error", message: "search backend down" } }, 502));
+      const r = await searchWeb("http://gw.example:6450", { queries: ["x"] }, { fetchImpl: cap.impl });
+      check("web 非 2xx：错误含 URL、HTTP 状态、type/message", !r.ok && r.error.includes("http://gw.example:6450/v1/web/search") && r.error.includes("502") && r.error.includes("gateway_error") && r.error.includes("search backend down"), JSON.stringify(r));
+      const cap2 = capFetchExt(() => jsonResponse({ error: { type: "rate_limit", message: "slow down" } }, 429));
+      const r2 = await fetchWeb("http://gw.example:6450", { urls: ["https://a.example/"] }, { fetchImpl: cap2.impl });
+      check("fetchWeb 非 2xx：错误含 URL/429/type/message", !r2.ok && r2.error.includes("/v1/web/fetch") && r2.error.includes("429") && r2.error.includes("rate_limit") && r2.error.includes("slow down"), JSON.stringify(r2));
+    }
+    const badSearch: Array<[string, unknown]> = [
+      ["非 JSON", "<html>"],
+      ["顶层非 object", [1]],
+      ["缺 responseId", { fetchId: null, queries: [] }],
+      ["queries 非数组", { responseId: "r", fetchId: null, queries: {} }],
+      ["query 项缺 query", { responseId: "r", fetchId: null, queries: [{ answer: "a", results: [] }] }],
+      ["results 非数组", { responseId: "r", fetchId: null, queries: [{ query: "q", answer: "a", error: null, results: {} }] }],
+      ["result 缺 url", { responseId: "r", fetchId: null, queries: [{ query: "q", answer: "a", error: null, results: [{ title: "t", snippet: "s" }] }] }],
+    ];
+    for (const [label, body] of badSearch) {
+      const r = await searchWeb("http://gw.example:6450", { queries: ["x"] }, { fetchImpl: capFetchExt(() => jsonResponse(body)).impl });
+      check(`searchWeb 畸形（${label}）→ ok:false 含 invalid`, !r.ok && r.cancelled === false && r.error.includes("invalid"), JSON.stringify(r));
+    }
+    const badFetch: Array<[string, unknown]> = [
+      ["缺 urls", { responseId: "r" }],
+      ["urls 非数组", { responseId: "r", urls: {} }],
+      ["项缺 url", { responseId: "r", urls: [{ title: "t", content: "c", error: null }] }],
+      ["项缺 content 且无 error", { responseId: "r", urls: [{ url: "https://a/", title: "t" }] }],
+    ];
+    for (const [label, body] of badFetch) {
+      const r = await fetchWeb("http://gw.example:6450", { urls: ["https://a/"] }, { fetchImpl: capFetchExt(() => jsonResponse(body)).impl });
+      check(`fetchWeb 畸形（${label}）→ ok:false 含 invalid`, !r.ok && r.error.includes("invalid"), JSON.stringify(r));
+    }
+    {
+      const rTo = await searchWeb("http://gw.example:6450", { queries: ["x"] }, { timeoutMs: 120, fetchImpl: hangFetch });
+      check("searchWeb 超时 → timed out 且非 cancelled", !rTo.ok && rTo.cancelled === false && rTo.error.includes("timed out"), JSON.stringify(rTo));
+      const c = new AbortController(); c.abort();
+      const rC = await fetchWeb("http://gw.example:6450", { urls: ["https://a/"] }, { signal: c.signal, fetchImpl: hangFetch });
+      check("fetchWeb 预取消 → cancelled:true", !rC.ok && rC.cancelled === true, JSON.stringify(rC));
+      const rDown = await searchWeb("http://gw.example:6450", { queries: ["x"] }, { fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as unknown as typeof fetch });
+      check("searchWeb 不可达 → unreachable 风格", !rDown.ok && rDown.error.includes("unreachable"), JSON.stringify(rDown));
+    }
+    // format 逐字快照
+    check("formatWebSearch 逐字：标题/answer/Sources/空 error 行省略",
+      formatWebSearch({ responseId: "r", fetchId: null, queries: [{ query: "alpha", answer: "Alpha answer", error: null, providers: [], results: [{ title: "Alpha Site", url: "https://alpha.example/", snippet: "alpha snippet" }] }] })
+        === "## alpha\nAlpha answer\nSources:\n- [Alpha Site](https://alpha.example/) — alpha snippet",
+      JSON.stringify(formatWebSearch({ responseId: "r", fetchId: null, queries: [{ query: "alpha", answer: "Alpha answer", error: null, providers: [], results: [{ title: "Alpha Site", url: "https://alpha.example/", snippet: "alpha snippet" }] }] })));
+    check("formatWebSearch: title 空用 url、snippet 空省略破折号、Error 行",
+      formatWebSearch({ responseId: "r", fetchId: null, queries: [{ query: "beta", answer: "", error: "beta failed", providers: [], results: [{ title: "", url: "https://beta.example/", snippet: "" }] }] })
+        === "## beta\nError: beta failed\nSources:\n- [https://beta.example/](https://beta.example/)",
+      JSON.stringify(formatWebSearch({ responseId: "r", fetchId: null, queries: [{ query: "beta", answer: "", error: "beta failed", providers: [], results: [{ title: "", url: "https://beta.example/", snippet: "" }] }] })));
+    check("formatWebSearch: 无 answer/error/results → No results found.",
+      formatWebSearch({ responseId: "r", fetchId: null, queries: [{ query: "q", answer: "", error: null, providers: [], results: [] }] }) === "## q\nNo results found.",
+      JSON.stringify(formatWebSearch({ responseId: "r", fetchId: null, queries: [{ query: "q", answer: "", error: null, providers: [], results: [] }] })));
+    check("formatWebSearch: 空 queries → No search queries were processed.",
+      formatWebSearch({ responseId: "r", fetchId: null, queries: [] }) === "No search queries were processed.");
+    check("formatWebSearch: 多 query 空行分隔",
+      formatWebSearch({ responseId: "r", fetchId: null, queries: [
+        { query: "a", answer: "A", error: null, providers: [], results: [] },
+        { query: "b", answer: "B", error: null, providers: [], results: [] },
+      ] }) === "## a\nA\n\n## b\nB",
+      JSON.stringify(formatWebSearch({ responseId: "r", fetchId: null, queries: [
+        { query: "a", answer: "A", error: null, providers: [], results: [] },
+        { query: "b", answer: "B", error: null, providers: [], results: [] },
+      ] })));
+    check("formatWebFetch 逐字：标题/URL/Status/Type/空行后 content",
+      formatWebFetch({ responseId: "r", urls: [{ url: "https://a.example/", title: "Page A", content: "hello a", error: null, mimeType: "text/html", status: 200 }] })
+        === "## Page A\nURL: https://a.example/\nStatus: 200\nType: text/html\n\nhello a",
+      JSON.stringify(formatWebFetch({ responseId: "r", urls: [{ url: "https://a.example/", title: "Page A", content: "hello a", error: null, mimeType: "text/html", status: 200 }] })));
+    check("formatWebFetch: 有 error 不输出 content（哪怕 content 非空）",
+      formatWebFetch({ responseId: "r", urls: [{ url: "https://b.example/", title: "", content: "SHOULD NOT SHOW", error: "fetch blew up" }] })
+        === "## https://b.example/\nURL: https://b.example/\nError: fetch blew up",
+      JSON.stringify(formatWebFetch({ responseId: "r", urls: [{ url: "https://b.example/", title: "", content: "SHOULD NOT SHOW", error: "fetch blew up" }] })));
+    check("formatWebFetch: 空 urls → No URLs were fetched.",
+      formatWebFetch({ responseId: "r", urls: [] }) === "No URLs were fetched.");
+    check("formatWebFetch: 多项空行分隔、无可选字段不输出 Status/Type 行",
+      formatWebFetch({ responseId: "r", urls: [
+        { url: "https://a/", title: "A", content: "ca", error: null },
+        { url: "https://b/", title: "B", content: "cb", error: null },
+      ] }) === "## A\nURL: https://a/\n\nca\n\n## B\nURL: https://b/\n\ncb",
+      JSON.stringify(formatWebFetch({ responseId: "r", urls: [
+        { url: "https://a/", title: "A", content: "ca", error: null },
+        { url: "https://b/", title: "B", content: "cb", error: null },
+      ] })));
+  }
+}
+
+console.log("");
 console.log(fail === 0 ? `全部通过（${pass} 条）` : `${fail} 条失败，${pass} 条通过`);
 process.exit(fail === 0 ? 0 : 1);

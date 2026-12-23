@@ -177,8 +177,20 @@ export function writeFacadeConfig(home: string, gateway: string): WriteResult {
   const tmp = `${file}.${randomUUID()}.tmp`;
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
+    // connect 只替换 gateway 一格：已有文件是 JSON object 时保留其它顶层字段
+    // （api / refreshMs / mcp / web 等都是同一份文件里的全机事实，写地址不该把它们抹掉）。
+    // 文件不存在 / 坏 JSON / 非 object 时按原行为只写 {gateway}。
+    let preserved: Record<string, unknown> = {};
+    try {
+      const existing: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (typeof existing === "object" && existing !== null && !Array.isArray(existing)) {
+        preserved = existing as Record<string, unknown>;
+      }
+    } catch {
+      preserved = {};
+    }
     // 0600 写在临时文件上，rename 原地替换：目标文件从头到尾要么是旧内容要么是新内容
-    fs.writeFileSync(tmp, `${JSON.stringify({ gateway }, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    fs.writeFileSync(tmp, `${JSON.stringify({ ...preserved, gateway }, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmp, file);
     return { ok: true, file };
   } catch (error) {

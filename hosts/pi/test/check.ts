@@ -482,6 +482,13 @@ interface Captured {
     beforeAgentStart?: (event: AgentStartEvent, ctx: HookContextLike) => void;
     beforeProviderHeaders?: (event: ProviderHeaderEvent, ctx: HookContextLike) => void;
   };
+  /** MCP/web 注册面（实现单新增入口）：记录调用供断言，不进 PiExtensionApi 旧形状 */
+  mcpServers: Map<string, any>;
+  mcpUnregistered: string[];
+  tools: Map<string, any>;
+  registerMcpServer?: (name: string, config: any) => void;
+  unregisterMcpServer?: (name: string) => void;
+  registerTool?: (tool: any) => void;
 }
 
 function fakePi(): PiExtensionApi & Captured {
@@ -491,6 +498,9 @@ function fakePi(): PiExtensionApi & Captured {
     command: null,
     commands: [],
     hooks: {},
+    mcpServers: new Map(),
+    mcpUnregistered: [],
+    tools: new Map(),
     registerProvider(name, config) {
       captured.provider = { name, config };
       captured.registrations.push({ name, config });
@@ -504,6 +514,16 @@ function fakePi(): PiExtensionApi & Captured {
       if (name === "before_agent_start") captured.hooks.beforeAgentStart = handler as (event: AgentStartEvent, ctx: HookContextLike) => void;
       if (name === "before_provider_headers") captured.hooks.beforeProviderHeaders = handler as (event: ProviderHeaderEvent, ctx: HookContextLike) => void;
     },
+    registerMcpServer(name: string, config: any) {
+      captured.mcpServers.set(name, config);
+    },
+    unregisterMcpServer(name: string) {
+      captured.mcpServers.delete(name);
+      captured.mcpUnregistered.push(name);
+    },
+    registerTool(tool: any) {
+      captured.tools.set(tool.name, tool);
+    },
   } as PiExtensionApi & Captured;
   return captured;
 }
@@ -516,7 +536,7 @@ function runFactory(env: Record<string, string>, home: string, extra: Partial<Pl
 }
 
 const gateway = await startFakeUpstream((req) =>
-  isModelsPath(req.url) ? { body: LISTED } : undefined,
+  isModelsPath(req.url) ? { body: LISTED } : req.url.includes("/v1/mcp/servers") ? { body: { object: "list", data: [] } } : undefined,
 );
 
 {
@@ -546,7 +566,7 @@ const gateway = await startFakeUpstream((req) =>
   check("可达时没有警告", warnings.length === 0, JSON.stringify(warnings));
   check(
     "打的是 /v1/models",
-    gateway.requests.length === 1 && isModelsPath(gateway.requests[0].url),
+    gateway.requests.filter((r) => isModelsPath(r.url)).length === 1,
     JSON.stringify(gateway.requests.map((r) => r.url)),
   );
 }
@@ -621,7 +641,7 @@ const gateway = await startFakeUpstream((req) =>
   await facadeModels(pi, options);
   check(
     "什么都没配时去试默认网关 127.0.0.1:6450",
-    seen.length === 1 && new URL(seen[0]).origin === "http://127.0.0.1:6450" && isModelsPath(new URL(seen[0]).pathname),
+    seen.filter((s) => isModelsPath(new URL(s).pathname)).length === 1 && seen.filter((s) => isModelsPath(new URL(s).pathname)).every((s) => new URL(s).origin === "http://127.0.0.1:6450"),
     JSON.stringify(seen),
   );
   check("默认网关连不上 → 不注册（models.json 继续生效）", pi.provider === null);
@@ -669,7 +689,7 @@ console.log("refreshModels 与 /facade-models");
 
 {
   let body: unknown = LISTED;
-  const live = await startFakeUpstream(() => ({ body }));
+  const live = await startFakeUpstream((req) => ({ body: req.url.includes("/v1/mcp/servers") ? { object: "list", data: [] } : body }));
   const { pi, warnings, options } = runFactory({ PI_FACADE_GATEWAY: live.url }, tempHome());
   await facadeModels(pi, options);
 
@@ -712,7 +732,7 @@ console.log("refreshModels 与 /facade-models");
 {
   // pi 每次注册/凭据变化都会重刷 provider，新的刷新会把旧的那次 abort。
   // 这种取消不能当成「网关出错」，否则每次正常启动都会多一条吓人的警告
-  const live = await startFakeUpstream(() => ({ body: LISTED }));
+  const live = await startFakeUpstream((req) => ({ body: req.url.includes("/v1/mcp/servers") ? { object: "list", data: [] } : LISTED }));
   const { pi, warnings, options } = runFactory({ PI_FACADE_GATEWAY: live.url }, tempHome());
   await facadeModels(pi, options);
   const before = warnings.length;
@@ -726,7 +746,7 @@ console.log("refreshModels 与 /facade-models");
 }
 
 {
-  const live = await startFakeUpstream((req) => (isModelsPath(req.url) ? { body: LISTED } : undefined));
+  const live = await startFakeUpstream((req) => (isModelsPath(req.url) ? { body: LISTED } : req.url.includes("/v1/mcp/servers") ? { body: { object: "list", data: [] } } : undefined));
   const { pi, options } = runFactory({ PI_FACADE_GATEWAY: live.url }, tempHome());
   await facadeModels(pi, options);
 
@@ -816,7 +836,7 @@ console.log("refreshModels 与 /facade-models");
 // ── refresh() 在成功后会清掉上一次的错误 ────────────────────────────────
 
 {
-  const live = await startFakeUpstream(() => ({ body: LISTED }));
+  const live = await startFakeUpstream((req) => ({ body: req.url.includes("/v1/mcp/servers") ? { object: "list", data: [] } : LISTED }));
   const state = { gateway: "", from: "", models: [] as PiModelEntry[], lastRefresh: null as number | null, lastError: "old failure" as string | null, registered: false, apiKey: "", api: "openai-responses" as const };
   const result = await refresh(state, { env: { PI_FACADE_GATEWAY: live.url }, home: tempHome() });
   check("refresh 成功后清掉 lastError", result.ok && state.lastError === null, JSON.stringify(state.lastError));
@@ -836,7 +856,7 @@ console.log("");
 console.log("/agentfacade 与 /agentfacade connect");
 
 {
-  const live = await startFakeUpstream((req) => (isModelsPath(req.url) ? { body: LISTED } : undefined));
+  const live = await startFakeUpstream((req) => (isModelsPath(req.url) ? { body: LISTED } : req.url.includes("/v1/mcp/servers") ? { body: { object: "list", data: [] } } : undefined));
   const { pi, options } = runFactory({ PI_FACADE_GATEWAY: live.url }, tempHome());
   await facadeModels(pi, options);
   check(
@@ -868,7 +888,7 @@ console.log("/agentfacade 与 /agentfacade connect");
 
 {
   // connect 的核心闭环：启动时踩默认地址没注册，connect 到一个活的网关后立即刷新并补注册
-  const live = await startFakeUpstream((req) => (isModelsPath(req.url) ? { body: LISTED } : undefined));
+  const live = await startFakeUpstream((req) => (isModelsPath(req.url) ? { body: LISTED } : req.url.includes("/v1/mcp/servers") ? { body: { object: "list", data: [] } } : undefined));
   // 路由型假 fetch：打到 connect 写入的那个地址才回清单，其它（默认地址）一律拒绝
   const routed = (async (input: unknown) => {
     const url = String(input);
@@ -895,7 +915,7 @@ console.log("/agentfacade 与 /agentfacade connect");
 
 {
   // 写失败：home 的 .config 被普通文件挡住。报错且内存里的地址原样不动
-  const live = await startFakeUpstream((req) => (isModelsPath(req.url) ? { body: LISTED } : undefined));
+  const live = await startFakeUpstream((req) => (isModelsPath(req.url) ? { body: LISTED } : req.url.includes("/v1/mcp/servers") ? { body: { object: "list", data: [] } } : undefined));
   const { pi, options } = runFactory({ PI_FACADE_GATEWAY: live.url }, tempHome());
   await facadeModels(pi, options);
   const home = options.home!;
@@ -941,6 +961,17 @@ console.log("密钥与轮询（注塑 fetch / 假时钟，全部离线）");
 
 const MOCK_GATEWAY = "http://pi-gw.example:6450";
 
+const PI_WEB_SEARCH_VALUE = {
+  responseId: "pi-resp-search", fetchId: null,
+  queries: [{ query: "alpha", answer: "Alpha answer", error: null, providers: ["p1"], results: [{ title: "Alpha Site", url: "https://alpha.example/", snippet: "alpha snippet" }] }],
+};
+const PI_WEB_FETCH_VALUE = {
+  responseId: "pi-resp-fetch",
+  urls: [{ url: "https://a.example/", title: "Page A", content: "hello a", error: null, mimeType: "text/html", status: 200 }],
+};
+const PI_WEB_SEARCH_TEXT = "## alpha\nAlpha answer\nSources:\n- [Alpha Site](https://alpha.example/) — alpha snippet";
+const PI_WEB_FETCH_TEXT = "## Page A\nURL: https://a.example/\nStatus: 200\nType: text/html\n\nhello a";
+
 function jsonResponse(payload: unknown): Response {
   return new Response(JSON.stringify(payload), { status: 200, headers: { "content-type": "application/json" } });
 }
@@ -951,7 +982,13 @@ interface CapturedFetch {
 }
 function authFetch(respond: () => Response | Promise<Response>): CapturedFetch {
   const headers: Array<Record<string, string> | undefined> = [];
-  const fetchImpl = (async (_input: unknown, init?: RequestInit) => {
+  const fetchImpl = (async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    // pi 默认开启 MCP 后启动会多拉一次 /v1/mcp/servers：既有目录用例的 headers 快照只钉模型请求，
+    // 所以这里按 URL 路由静默应答空 MCP 列表，不把它的头记进 feed.headers（否则旧断言全红但什么也没钉住）。
+    if (url.includes("/v1/mcp/servers")) return jsonResponse({ object: "list", data: [] });
+    if (url.includes("/v1/web/search")) return jsonResponse(PI_WEB_SEARCH_VALUE);
+    if (url.includes("/v1/web/fetch")) return jsonResponse(PI_WEB_FETCH_VALUE);
     headers.push(init?.headers as Record<string, string> | undefined);
     return respond();
   }) as unknown as typeof fetch;
@@ -996,10 +1033,14 @@ function fakeClock(): FakeClock {
     timers,
     scheduled,
     async fire() {
-      const entry = pending.shift();
-      if (!entry) throw new Error("no pending timer");
-      scheduled.splice(scheduled.indexOf(entry.timer), 1);
-      entry.timer.handler();
+      // 默认开启 MCP 后模型轮询与 MCP 轮询各挂一个定时器：fire 一次触发当前全部挂起定时器，
+      // 旧用例只关心模型那一轮的结果，多打的那轮 MCP（空列表、无变化）不改变任何旧断言。
+      const entries = pending.splice(0, pending.length);
+      if (entries.length === 0) throw new Error("no pending timer");
+      for (const entry of entries) {
+        scheduled.splice(scheduled.indexOf(entry.timer), 1);
+        entry.timer.handler();
+      }
       await new Promise<void>((resolve) => setImmediate(resolve));
     },
   };
@@ -1119,7 +1160,7 @@ function runMocked(env: Record<string, string>, home: string, fetchImpl: typeof 
   await facadeModels(pi, options);
   check(
     "轮询间隔来自 PI_FACADE_REFRESH_MS（不是共用变量或默认）",
-    clock.scheduled.length === 1 && clock.scheduled[0].ms === 45000,
+    clock.scheduled.length === 2 && clock.scheduled.every((t) => t.ms === 45000),
     JSON.stringify(clock.scheduled.map((t) => t.ms)),
   );
   check("挂钟时调了 unref（轮询不拦进程退出）", clock.scheduled[0]?.unrefHits === 1, JSON.stringify(clock.scheduled));
@@ -1136,7 +1177,7 @@ function runMocked(env: Record<string, string>, home: string, fetchImpl: typeof 
   check("（前置）启动时注册一次", pi.registrations.length === 1, String(pi.registrations.length));
   await clock.fire();
   check("清单没变：拉了但不重新注册", feed.headers.length === 2 && pi.registrations.length === 1, JSON.stringify({ fetches: feed.headers.length, registrations: pi.registrations.length }));
-  check("清单没变：仍挂下一轮", clock.scheduled.length === 1 && clock.scheduled[0].ms === 45000, JSON.stringify(clock.scheduled.map((t) => t.ms)));
+  check("清单没变：仍挂下一轮", clock.scheduled.length === 2 && clock.scheduled.every((t) => t.ms === 45000), JSON.stringify(clock.scheduled.map((t) => t.ms)));
   body = { data: LISTED.data.slice(0, 2) };
   await clock.fire();
   check("清单变了：重新注册一次", pi.registrations.length === 2, String(pi.registrations.length));
@@ -1167,7 +1208,7 @@ function runMocked(env: Record<string, string>, home: string, fetchImpl: typeof 
     pi.registrations.length === 1 && pi.provider?.config.models.length === LISTED.data.length,
     JSON.stringify({ registrations: pi.registrations.length, models: pi.provider?.config.models.length }),
   );
-  check("轮询失败：下一轮照样挂上", clock.scheduled.length === 1, String(clock.scheduled.length));
+  check("轮询失败：下一轮照样挂上", clock.scheduled.length === 2, String(clock.scheduled.length));
 }
 
 // ── /agentfacade probe：只接线，分类留给 core（新口径只探网关 /health） ──────
@@ -1890,7 +1931,7 @@ console.log("协议解析（config.json api → state.api → provider 配置）
     fs.mkdirSync(path.join(home, ".config", "agentfacade"), { recursive: true });
     fs.writeFileSync(path.join(home, ".config", "agentfacade", "config.json"), JSON.stringify(body));
   };
-  const live = await startFakeUpstream(() => ({ body: LISTED }));
+  const live = await startFakeUpstream((req) => ({ body: req.url.includes("/v1/mcp/servers") ? { object: "list", data: [] } : LISTED }));
   try {
     const home = tempHome();
     seedConfig(home, { api: "anthropic-messages" });
@@ -1923,6 +1964,269 @@ console.log("协议解析（config.json api → state.api → provider 配置）
       !bad.ok && bad.error.includes("api") && calls === 0 && badState.api === "openai-responses",
       JSON.stringify({ bad, calls, api: badState.api }),
     );
+  } finally {
+    await live.close();
+  }
+}
+// ── MCP / web 工具（pi 默认开启；实现单并行交付） ─────────────────────────
+// 为什么先红：这些断言对着尚未落地的 registerMcpServer/registerTool 路径，
+// 实现合入前应当红、合入后逐条转绿；红在「没注册」而不是类型崩溃，方便定位。
+console.log("");
+console.log("MCP 同步与 web 工具（pi 默认开启）");
+
+function seedFacadeCfg(home: string, body: unknown): void {
+  const dir = path.join(home, ".config", "agentfacade");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify(body));
+}
+interface PiRoutedCall { url: string; method: string; headers: Record<string, string>; body?: unknown }
+function piRoutedFetch(state: { mcpBody: unknown; failMcp?: boolean; webSearchBody?: unknown; webFetchBody?: unknown }) {
+  const calls: PiRoutedCall[] = [];
+  const impl = (async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers ?? {}) as Record<string, string>;
+    let body: unknown;
+    if (typeof init?.body === "string" && init.body !== "") { try { body = JSON.parse(init.body); } catch { body = init.body; } }
+    calls.push({ url, method: init?.method ?? "", headers, body });
+    if (url.includes("/v1/mcp/servers")) {
+      if (state.failMcp) throw new Error("connect ECONNREFUSED");
+      return jsonResponse(state.mcpBody);
+    }
+    if (url.includes("/v1/web/search")) return jsonResponse(state.webSearchBody ?? PI_WEB_SEARCH_VALUE);
+    if (url.includes("/v1/web/fetch")) return jsonResponse(state.webFetchBody ?? PI_WEB_FETCH_VALUE);
+    return jsonResponse(LISTED);
+  }) as unknown as typeof fetch;
+  return { impl, calls };
+}
+const PI_MCP_A = { id: "srv-a", name: "Server A", endpoint: "/mcp/srv-a", transport: "streamable-http" };
+const PI_MCP_B = { id: "srv-b", name: "Server B", endpoint: "/mcp/srv-b", transport: "streamable-http" };
+async function callPiTool(tool: any, params: unknown): Promise<any> {
+  // pi 真实 execute 签名是 (toolCallId, params, signal, onUpdate, ctx)；按它调，不按测试方便调
+  return tool.execute("call-1", params, undefined, () => {}, {});
+}
+function piToolText(result: any): string {
+  const content = result?.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("");
+  return "";
+}
+
+{
+  // 默认开启：启动同步 MCP + 注册 web 工具，带 key 时两边都带 Bearer
+  const home = tempHome();
+  const state: { mcpBody: unknown; failMcp?: boolean; webSearchBody?: unknown; webFetchBody?: unknown } = { mcpBody: { object: "list", data: [PI_MCP_B, PI_MCP_A] } };
+  const feed = piRoutedFetch(state);
+  const clock = fakeClock();
+  const { pi, warnings, options } = runFactory(
+    { PI_FACADE_GATEWAY: MOCK_GATEWAY, PI_FACADE_API_KEY: "sk-pi-mcp-1" },
+    home,
+    { fetchOptions: { fetchImpl: feed.impl }, timers: clock.timers },
+  );
+  await facadeModels(pi, options);
+  check("pi 默认开启 MCP：按 id 排序注册两台（hostName 取 name）", same([...pi.mcpServers.keys()], ["Server_A", "Server_B"]), JSON.stringify([...pi.mcpServers.keys()]));
+  const aCfg: any = pi.mcpServers.get("Server_A");
+  check("pi MCP 注册配置逐字：url=网关根+endpoint、description=name",
+    aCfg?.url === `${MOCK_GATEWAY}/mcp/srv-a` && aCfg?.description === "Server A", JSON.stringify(aCfg));
+  check("pi MCP 注册带 Bearer key", (aCfg?.headers?.Authorization ?? aCfg?.headers?.authorization) === "Bearer sk-pi-mcp-1", JSON.stringify(aCfg?.headers));
+  check("pi MCP 拉取：GET /v1/mcp/servers 带 Bearer",
+    feed.calls.some((c) => c.method === "GET" && c.url === `${MOCK_GATEWAY}/v1/mcp/servers` && c.headers.authorization === "Bearer sk-pi-mcp-1"),
+    JSON.stringify(feed.calls));
+  check("pi 默认注册 web_search/web_fetch 两工具", same([...pi.tools.keys()].sort(), ["web_fetch", "web_search"]), JSON.stringify([...pi.tools.keys()]));
+  const searchTool: any = pi.tools.get("web_search");
+  const fetchTool: any = pi.tools.get("web_fetch");
+  check("pi web_search schema 关键字段：description 非空、parameters.additionalProperties=false、有 query 相关属性",
+    typeof searchTool?.description === "string" && searchTool.description.length > 0 &&
+    searchTool.parameters?.additionalProperties === false &&
+    same(Object.keys(searchTool.parameters?.properties ?? {}).sort(), ["category", "domainFilter", "includeContent", "numResults", "objective", "queries", "query", "recencyFilter"]),
+    JSON.stringify({ d: searchTool?.description, p: searchTool?.parameters }));
+  check("pi web_fetch schema 关键字段：additionalProperties=false、有 url 相关属性",
+    fetchTool?.parameters?.additionalProperties === false &&
+    same(Object.keys(fetchTool.parameters?.properties ?? {}).sort(), ["forceClone", "mode", "url", "urls"]),
+    JSON.stringify(fetchTool?.parameters));
+
+  const searchResult = await callPiTool(searchTool, { queries: ["alpha"] }).catch(() => null);
+  check("pi web_search execute 返回格式化文本", piToolText(searchResult) === PI_WEB_SEARCH_TEXT, piToolText(searchResult));
+  check("pi web_search details 是结构化结果", same(searchResult?.details, PI_WEB_SEARCH_VALUE), JSON.stringify(searchResult?.details));
+  const searchCall = [...feed.calls].reverse().find((c) => c.url.includes("/v1/web/search"));
+  check("pi web_search 请求：POST /v1/web/search、Bearer、body 只含传入字段",
+    searchCall?.method === "POST" && searchCall.headers.authorization === "Bearer sk-pi-mcp-1" && same(searchCall.body, { queries: ["alpha"] }),
+    JSON.stringify(searchCall));
+  const fetchResult = await callPiTool(fetchTool, { urls: ["https://a.example/"] }).catch(() => null);
+  check("pi web_fetch execute 返回格式化文本 + details", piToolText(fetchResult) === PI_WEB_FETCH_TEXT && same(fetchResult?.details, PI_WEB_FETCH_VALUE), JSON.stringify(fetchResult));
+
+  let validationThrew = false;
+  try { await callPiTool(searchTool, { queries: [] }); } catch { validationThrew = true; }
+  check("pi web_search 至少一个 query（空 → 抛错且不打网关）", validationThrew, String(validationThrew));
+  let fetchValidationThrew = false;
+  try { await callPiTool(fetchTool, { urls: [] }); } catch { fetchValidationThrew = true; }
+  check("pi web_fetch 至少一个 url（空 → 抛错）", fetchValidationThrew, String(fetchValidationThrew));
+
+  state.webSearchBody = { error: { type: "gateway_error", message: "search backend down" } };
+  // 错误 envelope 走 200 包装不了状态：用 status 502 的专用场景在下面单列；这里先验畸形响应抛错
+  state.webSearchBody = { nope: true };
+  let gatewayThrew = false;
+  try { await callPiTool(searchTool, { queries: ["alpha"] }); } catch { gatewayThrew = true; }
+  check("pi web_search 网关畸形响应 → execute 抛错（不是拿空文本糊弄）", gatewayThrew, String(gatewayThrew));
+  state.webSearchBody = undefined;
+
+  // 轮询：列表变化卸载消失/旧名、注册新增；有效空列表卸载全部；拉取失败保留上次
+  state.mcpBody = { object: "list", data: [PI_MCP_B] };
+  await clock.fire();
+  check("pi MCP 轮询变化：srv-a 被卸载、srv-b 保留", !pi.mcpServers.has("Server_A") && pi.mcpServers.has("Server_B") && pi.mcpUnregistered.includes("Server_A"),
+    JSON.stringify({ keys: [...pi.mcpServers.keys()], unregistered: pi.mcpUnregistered }));
+  state.mcpBody = { object: "list", data: [] };
+  await clock.fire();
+  check("pi MCP 有效空列表：卸载全部己管", pi.mcpServers.size === 0, JSON.stringify([...pi.mcpServers.keys()]));
+  state.mcpBody = { object: "list", data: [PI_MCP_A] };
+  await clock.fire();
+  check("pi MCP 空列表后恢复：重新注册", pi.mcpServers.has("Server_A"), JSON.stringify([...pi.mcpServers.keys()]));
+  const warnCount = warnings.length;
+  state.failMcp = true;
+  await clock.fire();
+  check("pi MCP 拉取失败：保留上次注册且 warn", pi.mcpServers.has("Server_A") && warnings.length > warnCount,
+    JSON.stringify({ keys: [...pi.mcpServers.keys()], warnings }));
+  state.failMcp = false;
+}
+
+{
+  // config.json mcp=false：禁 MCP 但模型与 web 照常
+  const home = tempHome();
+  seedFacadeCfg(home, { gateway: MOCK_GATEWAY, mcp: false });
+  const state = { mcpBody: { object: "list", data: [PI_MCP_A] } };
+  const feed = piRoutedFetch(state);
+  const { pi, warnings, options } = runFactory({}, home, { fetchOptions: { fetchImpl: feed.impl }, timers: fakeClock().timers });
+  await facadeModels(pi, options);
+  check("pi config mcp=false：不拉 MCP、不注册 MCP，模型照常注册",
+    !feed.calls.some((c) => c.url.includes("/v1/mcp/servers")) && pi.mcpServers.size === 0 && pi.provider !== null,
+    JSON.stringify({ calls: feed.calls.map((c) => c.url), mcp: pi.mcpServers.size, provider: pi.provider?.name }));
+  check("pi config mcp=false：web 工具仍注册", pi.tools.has("web_search") && pi.tools.has("web_fetch"), JSON.stringify([...pi.tools.keys()]));
+}
+
+{
+  // config 里 web 非布尔 → warn 禁 web，模型仍注册
+  const home = tempHome();
+  seedFacadeCfg(home, { gateway: MOCK_GATEWAY, web: "yes" });
+  const state = { mcpBody: { object: "list", data: [] } };
+  const feed = piRoutedFetch(state);
+  const { pi, warnings, options } = runFactory({}, home, { fetchOptions: { fetchImpl: feed.impl }, timers: fakeClock().timers });
+  await facadeModels(pi, options);
+  check('pi config web:"yes" 非布尔 → warn 且禁用 web、模型仍注册',
+    pi.tools.size === 0 && pi.provider !== null && warnings.some((w) => w.includes("web")),
+    JSON.stringify({ tools: [...pi.tools.keys()], provider: pi.provider?.name, warnings }));
+}
+
+{
+  // options 覆盖 config（字段名按契约预期 mcp/web 顶层；若实现用别的形状，这条红即暴露）
+  const home = tempHome();
+  seedFacadeCfg(home, { gateway: MOCK_GATEWAY, mcp: false, web: false });
+  const state = { mcpBody: { object: "list", data: [PI_MCP_A] } };
+  const feed = piRoutedFetch(state);
+  const extra = { mcp: true, web: true } as unknown as Partial<PluginOptions>;
+  const { pi, options } = runFactory({}, home, { fetchOptions: { fetchImpl: feed.impl }, timers: fakeClock().timers, ...extra });
+  await facadeModels(pi, options);
+  check("pi options.mcp/web=true 覆盖 config false：MCP 与 web 都开",
+    pi.mcpServers.has("Server_A") && pi.tools.has("web_search"),
+    JSON.stringify({ mcp: [...pi.mcpServers.keys()], tools: [...pi.tools.keys()] }));
+
+  const home2 = tempHome();
+  seedFacadeCfg(home2, { gateway: MOCK_GATEWAY, mcp: true, web: true });
+  const feed2 = piRoutedFetch(state);
+  const extra2 = { mcp: false, web: false } as unknown as Partial<PluginOptions>;
+  const run2 = runFactory({}, home2, { fetchOptions: { fetchImpl: feed2.impl }, timers: fakeClock().timers, ...extra2 });
+  await facadeModels(run2.pi, run2.options);
+  check("pi options.mcp/web=false 覆盖 config true：都不开、模型照常",
+    run2.pi.mcpServers.size === 0 && run2.pi.tools.size === 0 && run2.pi.provider !== null,
+    JSON.stringify({ mcp: run2.pi.mcpServers.size, tools: run2.pi.tools.size }));
+}
+
+{
+  // 缺 registerMcpServer/registerTool：warn 跳过对应 feature，模型注册不受影响
+  const state = { mcpBody: { object: "list", data: [PI_MCP_A] } };
+  const feed = piRoutedFetch(state);
+  const { pi, warnings, options } = runFactory({ PI_FACADE_GATEWAY: MOCK_GATEWAY }, tempHome(), { fetchOptions: { fetchImpl: feed.impl }, timers: fakeClock().timers });
+  delete (pi as any).registerMcpServer;
+  delete (pi as any).unregisterMcpServer;
+  delete (pi as any).registerTool;
+  await facadeModels(pi, options);
+  check("pi 缺 registerMcpServer/registerTool → warn 跳过、模型仍注册",
+    pi.provider !== null && warnings.some((w) => w.includes("MCP") || w.includes("mcp")) && warnings.some((w) => w.includes("web")),
+    JSON.stringify({ provider: pi.provider?.name, warnings }));
+  check("pi 缺注册面时不抛异常（工厂正常返回）", pi.command !== null, String(pi.command?.name));
+}
+
+{
+  // registerMcpServer 逐条抛错：warn 跳过该条，其余照常
+  const state = { mcpBody: { object: "list", data: [PI_MCP_A, PI_MCP_B] } };
+  const feed = piRoutedFetch(state);
+  const { pi, warnings, options } = runFactory({ PI_FACADE_GATEWAY: MOCK_GATEWAY }, tempHome(), { fetchOptions: { fetchImpl: feed.impl }, timers: fakeClock().timers });
+  const original = pi.registerMcpServer!;
+  pi.registerMcpServer = (name: string, config: any) => {
+    if (name === "Server_A") throw new Error("host rejects A");
+    original(name, config);
+  };
+  await facadeModels(pi, options);
+  check("pi 单台 registerMcpServer 抛错 → warn 跳过该台、另一台照常注册",
+    !pi.mcpServers.has("Server_A") && pi.mcpServers.has("Server_B") && warnings.some((w) => w.includes("Server_A") || w.includes("host rejects A")),
+    JSON.stringify({ keys: [...pi.mcpServers.keys()], warnings }));
+}
+
+{
+  // connect 保留 config 里其他字段（实现走 core writeFacadeConfig，pi 侧钉住闭环）
+  const home = tempHome();
+  seedFacadeCfg(home, { gateway: "http://old.example:6450", mcp: false, web: true, refreshMs: 60000 });
+  const state = { mcpBody: { object: "list", data: [] } };
+  const feed = piRoutedFetch(state);
+  const { pi, options } = runFactory({ PI_FACADE_GATEWAY: MOCK_GATEWAY }, home, { fetchOptions: { fetchImpl: feed.impl }, timers: fakeClock().timers });
+  await facadeModels(pi, options);
+  await pi.command!.handler(`connect ${MOCK_GATEWAY}`, { ui: { notify: () => {} } });
+  const parsed = JSON.parse(fs.readFileSync(path.join(home, ".config", "agentfacade", "config.json"), "utf8"));
+  check("pi connect 后 config.json 保留 mcp/web/refreshMs、只换 gateway",
+    parsed.mcp === false && parsed.web === true && parsed.refreshMs === 60000 && parsed.gateway === MOCK_GATEWAY,
+    JSON.stringify(parsed));
+}
+
+// ── 真实 localhost mock gateway 集成（node:http + 真 fetch，非假 fetch） ─────
+console.log("");
+console.log("真实 localhost mock gateway 集成（pi 入口，真 HTTP）");
+{
+  const live = await startFakeUpstream((req) => {
+    if (req.url.includes("/v1/mcp/servers")) return { body: { object: "list", data: [PI_MCP_A] } };
+    if (req.url.includes("/v1/web/search")) return { body: PI_WEB_SEARCH_VALUE };
+    if (req.url.includes("/v1/web/fetch")) return { body: PI_WEB_FETCH_VALUE };
+    if (isModelsPath(req.url)) return { body: LISTED };
+    return undefined;
+  });
+  try {
+    const { pi, warnings, options } = runFactory(
+      { PI_FACADE_GATEWAY: live.url, PI_FACADE_API_KEY: "sk-live-7" },
+      tempHome(),
+      { timers: fakeClock().timers },
+    );
+    await facadeModels(pi, options);
+    const mcpReq = live.requests.find((r) => r.url.includes("/v1/mcp/servers"));
+    check("集成：真实 HTTP GET /v1/mcp/servers（路径逐字、无 query 乱入）",
+      mcpReq?.method === "GET" && mcpReq.url === "/v1/mcp/servers", JSON.stringify(mcpReq && { m: mcpReq.method, u: mcpReq.url }));
+    check("集成：真实 HTTP 带 Authorization Bearer",
+      mcpReq?.headers.authorization === "Bearer sk-live-7", JSON.stringify(mcpReq?.headers));
+    const aCfg: any = pi.mcpServers.get("Server_A");
+    check("集成：真实同步注册到假 pi（url 拼到 live 网关）",
+      aCfg?.url === `${live.url}/mcp/srv-a` && aCfg?.description === "Server A", JSON.stringify(aCfg));
+    const searchTool: any = pi.tools.get("web_search");
+    const searchResult = await callPiTool(searchTool, { queries: ["alpha"] }).catch(() => null);
+    check("集成：web_search 经真实 HTTP 返回格式化文本", piToolText(searchResult) === PI_WEB_SEARCH_TEXT, piToolText(searchResult));
+    const searchReq = [...live.requests].reverse().find((r) => r.url.includes("/v1/web/search"));
+    check("集成：web search 请求方法/路径/头/body 逐字",
+      searchReq?.method === "POST" && searchReq.url === "/v1/web/search" &&
+      searchReq.headers.authorization === "Bearer sk-live-7" &&
+      searchReq.headers["content-type"]?.includes("application/json") &&
+      same(searchReq.json(), { queries: ["alpha"] }),
+      JSON.stringify(searchReq && { m: searchReq.method, u: searchReq.url, h: searchReq.headers, b: searchReq.body }));
+    const fetchResult = await callPiTool(pi.tools.get("web_fetch"), { urls: ["https://a.example/"] }).catch(() => null);
+    check("集成：web_fetch 经真实 HTTP 返回格式化文本", piToolText(fetchResult) === PI_WEB_FETCH_TEXT, piToolText(fetchResult));
+    const fetchReq = [...live.requests].reverse().find((r) => r.url.includes("/v1/web/fetch"));
+    check("集成：web fetch 请求 body 逐字", fetchReq?.method === "POST" && same(fetchReq.json(), { urls: ["https://a.example/"] }),
+      JSON.stringify(fetchReq && { m: fetchReq.method, u: fetchReq.url, b: fetchReq.body }));
+    check("集成：除 MCP synced 信息行外无警告", warnings.filter((w) => !w.startsWith("MCP servers synced:")).length === 0, JSON.stringify(warnings));
   } finally {
     await live.close();
   }

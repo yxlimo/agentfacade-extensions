@@ -13,6 +13,10 @@ import { resolveConfiguredApi } from "../../core/gateway-config.ts";
 import { DEFAULT_TIMEOUT_MS, NO_GATEWAY_HINT, resolveGateway } from "./gateway-config.ts";
 import { registerSessionHeaders } from "./session-headers.ts";
 
+import { resolveFeatureToggle } from "../../core/features.ts";
+import { startMcpPolling } from "../../core/mcp.ts";
+import { createOpencodeMcpSync } from "./mcp.ts";
+import { registerOpencodeWebTools } from "./web.ts";
 const PREFIX = "[facade-models]";
 
 /** 会出现在 opencode 的插件列表里 */
@@ -38,6 +42,12 @@ export interface OpencodePluginOptions {
   displayName?: string;
   /** 轮询器的定时器（测试注入假时钟） */
   timers?: PollerTimers;
+  /** MCP 同步开关：优先级高于 config.json 顶层 "mcp"；两者都没写时 opencode 默认关闭（手动设 true 才开启） */
+  mcp?: boolean;
+  /** Web 工具覆盖开关：优先级高于 config.json 顶层 "web"；两者都没写时 opencode 默认关闭 */
+  web?: boolean;
+  /** Web 工具的超时预算（毫秒）；不给走 core 的 web 默认值 */
+  webTimeoutMs?: number;
 }
 
 /** cancelled 与失败分开（前者是调用方自己不要了）；成功时把要注册的东西一起交回来 */
@@ -117,6 +127,9 @@ export interface OpencodeV2Context {
     /** v2 的域刷新；本插件不调它（周期刷新走 core 轮询 + transform 重新 add），声明它只是为了让调用方知道它存在 */
     reload?(): Promise<void>;
   };
+  tool?: { transform(cb: (editor: { list(): readonly unknown[]; get(id: string): unknown; add(tool: Record<string, unknown>): void; update(id: string, fn: (tool: Record<string, unknown>) => void): void; remove(id: string): void }) => void): Promise<unknown> };
+  mcp?: { transform(cb: (editor: { list(): readonly [string, Record<string, unknown>][]; get(name: string): Record<string, unknown> | undefined; set(name: string, config: Record<string, unknown>): void; update(name: string, fn: (config: Record<string, unknown>) => void): void; remove(name: string): void }) => void): Promise<unknown> };
+  permission?: { assert(input: Record<string, unknown>): Promise<void> };
   /**
    * 会话钩子面：由 opencode 运行时注入。它的类型包不在本仓依赖里，这里只声明用到的那一格，
    * 形状照上游运行时（2.2.7 实测）：model.request 事件的 headers 可直接改。opencode 原生就发
@@ -146,6 +159,46 @@ export async function setup(
   // 会话身份头与网关是否可达无关：即使这一轮拉不到清单、provider 没注册，钩子也要在；
   // 钩子注册失败由 session-headers.ts 吞掉，绝不连带 provider 注册。
   await registerSessionHeaders(ctx);
+  // 功能开关与 MCP/Web 初始化必须赶在模型刷新失败的早退之前：模型拉不到不该连累已启用的功能，
+  // 两条功能各自独立，开关写错只 warn 并关掉对应功能。opencode 两项默认关（与 pi 默认开相反）：
+  // 覆盖内置 web 工具和注入 MCP 服务器都是改动用户当前 agent 行为的动作，要用户手动打开。
+  const mcpToggle = resolveFeatureToggle({ name: "mcp", hostValue: options.mcp, hostLabel: "OpencodePluginOptions", home: options.home, defaultEnabled: false });
+  if (!mcpToggle.ok) warn(mcpToggle.error);
+  const webToggle = resolveFeatureToggle({ name: "web", hostValue: options.web, hostLabel: "OpencodePluginOptions", home: options.home, defaultEnabled: false });
+  if (!webToggle.ok) warn(webToggle.error);
+  if (mcpToggle.ok && mcpToggle.enabled) {
+    if (typeof ctx.mcp?.transform !== "function") {
+      warn("MCP registration is not available (ctx.mcp missing) — skipping MCP sync");
+    } else {
+      const mcpSync = createOpencodeMcpSync(ctx, { env: options.env, home: options.home, warn, fetchOptions: options.fetchOptions });
+      try {
+        const outcome = await mcpSync.refresh();
+        if (!outcome.ok && !outcome.cancelled) warn(`MCP sync failed: ${outcome.error}`);
+      } catch (error) {
+        warn(`MCP sync failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      startMcpPolling({
+        prefix: "OPENCODE",
+        sync: mcpSync,
+        log: warn,
+        env: options.env ?? process.env,
+        home: options.home,
+        timers: options.timers,
+      });
+    }
+  }
+  if (webToggle.ok && webToggle.enabled) {
+    if (typeof ctx.tool?.transform !== "function") {
+      warn("web tools are not available (ctx.tool missing) — skipping websearch/webfetch override");
+    } else {
+      try {
+        const registered = await registerOpencodeWebTools(ctx, { env: options.env, home: options.home, warn, fetchOptions: options.fetchOptions, webTimeoutMs: options.webTimeoutMs });
+        if (!registered) warn("web tools are not available (ctx.tool missing) — skipping websearch/webfetch override");
+      } catch (error) {
+        warn(`web tools could not be registered: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
 
   const result = await refresh(state, options);
   if (!result.ok) {

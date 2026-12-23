@@ -1774,6 +1774,36 @@ async function dshSettle(state: DshState): Promise<void> {
   check("dsh search provider 网关畸形响应 → 抛错（不吞成空答案）", threw, String(threw));
 }
 {
+  // webTimeoutMs 转发：挂死的 web/search 在 60ms 被 core 超时打断
+  const home = tempHome();
+  dshSeedFacade(home, { gateway: GATEWAY, web: true });
+  const hangImpl = (async (input: any, init?: any) => {
+    const url = String(input);
+    if (url.includes("/v1/web/search") || url.includes("/v1/web/fetch")) {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    }
+    return jsonResponse(SEEDED);
+  }) as unknown as typeof fetch;
+  const services = dshFakeServices();
+  const { ctx } = dshModernHostCtx(services);
+  const state = createState();
+  await apply(ctx, configWith(hangImpl, { home, env: {}, timers: fakeClock().timers, warn: () => {}, webTimeoutMs: 60 }), state);
+  await dshSettle(state);
+  const race = <T>(promise: Promise<T>, ms = 1500): Promise<T> => Promise.race([
+    promise,
+    new Promise<T>((_resolve, reject) => setTimeout(() => reject(new Error("test deadline exceeded")), ms)),
+  ]);
+  const t0 = Date.now();
+  let err: any = null;
+  try { await race(dshCallProvider(services.searchProvider, "search", { query: "alpha" })); } catch (e: any) { err = e; }
+  const elapsed = Date.now() - t0;
+  check("dsh webTimeoutMs 转发到 core（60ms 超时生效）",
+    String(err?.message ?? "").includes("timed out after 60ms") && elapsed >= 40 && elapsed < 800,
+    JSON.stringify({ err: String(err?.message ?? ""), elapsed }));
+}
+{
   // 同名 register 抛错 warn 跳过；空列表经轮询释放（这里验启动期抛错隔离）
   const home = tempHome();
   dshSeedFacade(home, { gateway: GATEWAY, mcp: true });

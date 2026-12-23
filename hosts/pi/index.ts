@@ -215,8 +215,12 @@ export default async function facadeModels(pi: PiExtensionApi, options: PluginOp
     }
   }
   if (webToggle.ok && webToggle.enabled) {
-    if (!registerPiWebTools(pi, { env: options.env, home: options.home, warn, fetchOptions: options.fetchOptions, webTimeoutMs: options.webTimeoutMs })) {
-      warn("web tools are not available in this pi version (registerTool missing) — skipping web_search/web_fetch");
+    try {
+      if (!registerPiWebTools(pi, { env: options.env, home: options.home, warn, fetchOptions: options.fetchOptions, webTimeoutMs: options.webTimeoutMs })) {
+        warn("web tools are not available in this pi version (registerTool missing) — skipping web_search/web_fetch");
+      }
+    } catch (error) {
+      warn(`web tools could not be registered: ${error instanceof Error ? error.message : String(error)} — skipping web_search/web_fetch`);
     }
   }
   const refreshMcp = async (): Promise<void> => {

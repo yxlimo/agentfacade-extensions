@@ -142,6 +142,17 @@ export function registerPiWebTools(pi: PiToolApi, options: PiWebOptions = {}): b
       if (urls.length === 0 && url === undefined) {
         throw new Error("web_fetch requires at least one non-empty url or urls entry");
       }
+      for (const target of [...urls, ...(url !== undefined ? [url] : [])]) {
+        let parsed: URL;
+        try {
+          parsed = new URL(target);
+        } catch {
+          throw new Error(`web_fetch requires an http(s) URL: ${target}`);
+        }
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          throw new Error(`web_fetch requires an http(s) URL: ${target}`);
+        }
+      }
       const request: WebFetchRequest = {
         ...(Array.isArray(params.urls) && params.urls.length > 0 ? { urls: params.urls.filter((v): v is string => typeof v === "string") } : {}),
         ...(typeof params.url === "string" ? { url: params.url } : {}),

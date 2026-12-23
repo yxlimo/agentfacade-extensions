@@ -1595,11 +1595,11 @@ check(
 check("默认导出没有 v1 遗留的 server 一格", !("server" in plugin), brief(Object.keys(plugin)));
 
 {
-  const SOURCES = ["catalog.ts", "v2.ts", "gateway-config.ts", "index.ts", "session-headers.ts"];
+  const SOURCES = ["catalog.ts", "v2.ts", "gateway-config.ts", "index.ts", "session-headers.ts", "mcp.ts", "web.ts"];
   const files = SOURCES.map((name) => path.join(HOST_DIR, name));
-  check("五个源文件都在", files.every((file) => fs.existsSync(file)), JSON.stringify(SOURCES));
+  check("七个源文件都在", files.every((file) => fs.existsSync(file)), JSON.stringify(SOURCES));
   // 网关协议与 core 的归一化词汇不属于 agent 层：这一层只接收 ModelSpec[]
-  const PROTOCOL = ["/v1/models", "context_window", "max_output_tokens", "display_name", "effort_options", "fetch("];
+  const PROTOCOL = ["/v1/models", "/v1/mcp/servers", "/v1/web/search", "/v1/web/fetch", "context_window", "max_output_tokens", "display_name", "effort_options", "fetch("];
   const protocolHits: string[] = [];
   // 写文件的 API 一个都不许有：注册必须是运行时的，用户的配置只能由用户自己改
   const WRITES = ["writeFile", "appendFile", "createWriteStream", "mkdirSync", "unlink", "renameSync", "copyFile", "truncate"];
@@ -1736,7 +1736,7 @@ async function ocCallTool(tool: any, args: unknown): Promise<any> {
   if (typeof tool?.execute !== "function") throw new Error("tool execute missing (not taken over)");
   return tool.execute(args, {});
 }
-function ocFakeCtx(opts: { userMcp?: Array<Record<string, unknown>>; withServices?: boolean } = {}): OcFake {
+function ocFakeCtx(opts: { userMcp?: Array<Record<string, unknown>>; withServices?: boolean; failAddTools?: string[] } = {}): OcFake {
   const providerAdded: OpencodeV2Payload[] = [];
   let providerCalls = 0, mcpCalls = 0, toolCalls = 0;
   const mcpEntries = new Map<string, any>();
@@ -1752,13 +1752,18 @@ function ocFakeCtx(opts: { userMcp?: Array<Record<string, unknown>>; withService
     has(key: string) { return mcpEntries.has(key); },
   };
   const tools = new Map<string, any>([
-    ["websearch", { name: "websearch", builtin: true }],
-    ["webfetch", { name: "webfetch", builtin: true }],
+    ["websearch", { name: "websearch", builtin: true, options: { codemode: { pinned: true } } }],
+    ["webfetch", { name: "webfetch", builtin: true, options: { codemode: false } }],
   ]);
   const toolOps: string[] = [];
   const removedTools: string[] = [];
   const toolEditor = {
-    add(tool: any) { toolOps.push(`add:${tool.name ?? tool.id}`); tools.set(tool.name ?? tool.id, tool); },
+    add(tool: any) {
+      const name = String(tool.name ?? tool.id);
+      if (opts.failAddTools?.includes(name)) throw new Error(`editor add rejected: ${name}`);
+      toolOps.push(`add:${name}`);
+      tools.set(name, tool);
+    },
     remove(name: string) { toolOps.push(`remove:${name}`); removedTools.push(name); tools.delete(name); },
     list() { return [...tools.values()]; },
     get(name: string) { return tools.get(name); },
@@ -1827,7 +1832,7 @@ async function ocSetup(fake: OcFake, opts: { home?: string; env?: Record<string,
     JSON.stringify({ entry: fake.mcpEntries.get("Server_A"), warnings }));
 }
 {
-  // options 打开 web（覆盖 config 的 false）：先 remove 内置再 add 同名；execute 走权限+网关
+  // options 打开 web（覆盖 config 的 false）：同名 add 直接覆盖内置并保留 options；execute 走权限+网关
   const home = tempHome();
   seedFacadeOc(home, { gateway: GATEWAY, web: false, mcp: false });
   const feed = ocRoutedFetch({});
@@ -1838,16 +1843,20 @@ async function ocSetup(fake: OcFake, opts: { home?: string; env?: Record<string,
     extra: { web: true } as Record<string, unknown>,
   });
   void warnings;
-  check("opencode options.web=true 覆盖 config false：tool transform 调了、内置 websearch/webfetch 先 remove 再 add 同名",
-    fake.toolTransforms() >= 1 && fake.removedTools.includes("websearch") && fake.removedTools.includes("webfetch") &&
+  check("opencode options.web=true 覆盖 config false：同名 add 直接覆盖、无 remove、保留内置 options",
+    fake.toolTransforms() >= 1 && fake.removedTools.length === 0 &&
     fake.tools.get("websearch")?.builtin !== true && fake.tools.get("webfetch")?.builtin !== true &&
-    typeof fake.tools.get("websearch")?.execute === "function" && typeof fake.tools.get("webfetch")?.execute === "function",
-    JSON.stringify({ removed: fake.removedTools, ops: fake.toolOps, tools: [...fake.tools.keys()] }));
+    typeof fake.tools.get("websearch")?.execute === "function" && typeof fake.tools.get("webfetch")?.execute === "function" &&
+    same(fake.tools.get("websearch")?.options, { codemode: { pinned: true } }) &&
+    same(fake.tools.get("webfetch")?.options, { codemode: false }),
+    JSON.stringify({ removed: fake.removedTools, ops: fake.toolOps, ws: fake.tools.get("websearch")?.options, wf: fake.tools.get("webfetch")?.options }));
 
   const searchTool: any = fake.tools.get("websearch");
   const searchResult: any = await ocCallTool(searchTool, { query: "alpha" }).catch((e: any) => ({ __error: String(e?.message ?? e) }));
-  check("opencode websearch execute：调 permission.assert（action/resources 含 websearch 与 query）",
-    fake.permissionCalls.length >= 1 && JSON.stringify(fake.permissionCalls).includes("websearch") && JSON.stringify(fake.permissionCalls).includes("alpha"),
+  const searchPermission = fake.permissionCalls.find((args) => args[0]?.action === "websearch")?.[0];
+  check("opencode websearch execute：permission.assert action/resources 含 websearch 与 query、save 为 ['*']",
+    fake.permissionCalls.length >= 1 && JSON.stringify(fake.permissionCalls).includes("websearch") && JSON.stringify(fake.permissionCalls).includes("alpha") &&
+    same(searchPermission?.save, ["*"]),
     JSON.stringify(fake.permissionCalls));
   check("opencode websearch execute：返回格式化 content", ocTextOf(searchResult) === OC_SEARCH_TEXT, JSON.stringify(searchResult).slice(0, 400));
   check("opencode websearch execute：metadata 带 responseId", searchResult?.metadata?.responseId === "oc-resp-search", JSON.stringify(searchResult?.metadata));
@@ -1859,6 +1868,11 @@ async function ocSetup(fake: OcFake, opts: { home?: string; env?: Record<string,
   const fetchTool: any = fake.tools.get("webfetch");
   const fetchResult: any = await ocCallTool(fetchTool, { url: "https://a.example/page#section", format: "html", timeout: 30 }).catch((e: any) => ({ __error: String(e?.message ?? e) }));
   check("opencode webfetch execute：返回格式化 content", ocTextOf(fetchResult) === OC_FETCH_TEXT, JSON.stringify(fetchResult).slice(0, 400));
+  const fetchPermission = fake.permissionCalls.find((args) => args[0]?.action === "webfetch")?.[0];
+  check("opencode webfetch permission.assert：resource 去 fragment、save 是站点规则",
+    same(fetchPermission?.resources, ["https://a.example/page"]) &&
+    same(fetchPermission?.save, ["https://a.example", "https://a.example/*"]),
+    JSON.stringify(fetchPermission));
   const fetchIdx = feed.calls.map((u: string) => u.includes("/v1/web/fetch")).lastIndexOf(true);
   const fetchBody: any = ocBodyOf(feed.inits[fetchIdx]);
   check("opencode webfetch：去 fragment（body urls 不含 #section）",
@@ -1868,8 +1882,14 @@ async function ocSetup(fake: OcFake, opts: { home?: string; env?: Record<string,
     fetchBody?.mode === "raw" && fetchBody?.timeoutMs === undefined && fetchBody?.timeout === undefined,
     JSON.stringify(fetchBody));
   let schemeThrew = false;
+  const permissionBeforeScheme = fake.permissionCalls.length;
   try { await fetchTool.execute({ url: "ftp://a.example/file" }, {}); } catch { schemeThrew = true; }
-  check("opencode webfetch：非 http(s) 校验抛错", schemeThrew, String(schemeThrew));
+  check("opencode webfetch：非 http(s) 校验抛错且不先弹权限", schemeThrew && fake.permissionCalls.length === permissionBeforeScheme, JSON.stringify({ schemeThrew, permissionBeforeScheme, now: fake.permissionCalls.length }));
+  const timeoutBounds: string[] = [];
+  for (const badTimeout of [0, -1, 9999]) {
+    try { await fetchTool.execute({ url: "https://a.example/", timeout: badTimeout }, {}); } catch (e: any) { timeoutBounds.push(String(e?.message ?? e)); }
+  }
+  check("opencode webfetch：timeout 越界（0/-1/9999）抛错拒绝", timeoutBounds.length === 3 && timeoutBounds.every((m) => m.includes("timeout")), JSON.stringify(timeoutBounds));
 
   // 单 URL error 抛错（core fetch 项 error 非空）
   const errFeedState = { fetchBody: { responseId: "r2", urls: [{ url: "https://a.example/", title: "", content: "", error: "upstream blew up" }] } };
@@ -1879,6 +1899,55 @@ async function ocSetup(fake: OcFake, opts: { home?: string; env?: Record<string,
   let singleThrew = false;
   try { await fake2.tools.get("webfetch").execute({ url: "https://a.example/" }, {}); } catch { singleThrew = true; }
   check("opencode webfetch：单 URL error → execute 抛错", singleThrew, String(singleThrew));
+}
+{
+  // 同名 add 抛错时不能把内置工具删掉（不能先 remove 后 add）
+  const home = tempHome();
+  seedFacadeOc(home, { gateway: GATEWAY, web: false, mcp: false });
+  const feed = ocRoutedFetch({});
+  const failFake = ocFakeCtx({ failAddTools: ["webfetch"] });
+  const warnings = await ocSetup(failFake, { home, env: {}, fetchImpl: feed.impl, extra: { web: true, mcp: false } as Record<string, unknown> });
+  check("opencode add 抛错不删内置工具：无 remove、webfetch 保持内置、websearch 已覆盖",
+    failFake.removedTools.length === 0 &&
+    failFake.tools.get("webfetch")?.builtin === true &&
+    typeof failFake.tools.get("websearch")?.execute === "function",
+    JSON.stringify({ removed: failFake.removedTools, ops: failFake.toolOps, wf: failFake.tools.get("webfetch"), warnings }));
+}
+{
+  // 超时：webfetch timeout 秒→毫秒；websearch 用 webTimeoutMs；越界已在前一用例拒绝
+  const home = tempHome();
+  seedFacadeOc(home, { gateway: GATEWAY, web: false, mcp: false });
+  const hangFetch = (async (input: any, init?: any) => {
+    const url = String(input);
+    if (url.includes("/v1/web/search") || url.includes("/v1/web/fetch")) {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    }
+    return jsonResponse({ data: [{ id: "model-01" }] });
+  }) as unknown as typeof fetch;
+  const fake = ocFakeCtx();
+  await ocSetup(fake, { home, env: {}, fetchImpl: hangFetch, extra: { web: true, mcp: false, webTimeoutMs: 60 } as Record<string, unknown> });
+  const race = <T>(promise: Promise<T>, ms = 1500): Promise<T> => Promise.race([
+    promise,
+    new Promise<T>((_resolve, reject) => setTimeout(() => reject(new Error("test deadline exceeded")), ms)),
+  ]);
+  const search = fake.tools.get("websearch");
+  const t0 = Date.now();
+  let searchErr: any = null;
+  try { await race(ocCallTool(search, { query: "alpha" })); } catch (e: any) { searchErr = e; }
+  const searchElapsed = Date.now() - t0;
+  check("opencode websearch 用 webTimeoutMs 转发超时（60ms 生效）",
+    String(searchErr?.message ?? "").includes("timed out after 60ms") && searchElapsed >= 40 && searchElapsed < 800,
+    JSON.stringify({ err: String(searchErr?.message ?? ""), searchElapsed }));
+  const fetchTool = fake.tools.get("webfetch");
+  const t1 = Date.now();
+  let fetchErr: any = null;
+  try { await race(fetchTool.execute({ url: "https://a.example/", timeout: 0.05 }, {})); } catch (e: any) { fetchErr = e; }
+  const fetchElapsed = Date.now() - t1;
+  check("opencode webfetch timeout 秒→毫秒（0.05s → 50ms 生效）",
+    String(fetchErr?.message ?? "").includes("timed out after 50ms") && fetchElapsed >= 30 && fetchElapsed < 800,
+    JSON.stringify({ err: String(fetchErr?.message ?? ""), fetchElapsed }));
 }
 {
   // MCP 轮询：消失 remove、空列表清空己管但留用户条目、失败保留

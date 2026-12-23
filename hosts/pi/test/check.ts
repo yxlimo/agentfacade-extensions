@@ -2060,6 +2060,12 @@ function piToolText(result: any): string {
   let fetchValidationThrew = false;
   try { await callPiTool(fetchTool, { urls: [] }); } catch { fetchValidationThrew = true; }
   check("pi web_fetch 至少一个 url（空 → 抛错）", fetchValidationThrew, String(fetchValidationThrew));
+  let schemeValidationThrew = false;
+  try { await callPiTool(fetchTool, { url: "ftp://a.example/file" }); } catch { schemeValidationThrew = true; }
+  check("pi web_fetch 非 http(s) 校验抛错", schemeValidationThrew, String(schemeValidationThrew));
+  let arraySchemeThrew = false;
+  try { await callPiTool(fetchTool, { urls: ["https://a.example/", "file:///etc/passwd"] }); } catch { arraySchemeThrew = true; }
+  check("pi web_fetch urls 数组中任一非 http(s) 校验抛错", arraySchemeThrew, String(arraySchemeThrew));
 
   state.webSearchBody = { error: { type: "gateway_error", message: "search backend down" } };
   // 错误 envelope 走 200 包装不了状态：用 status 502 的专用场景在下面单列；这里先验畸形响应抛错
@@ -2168,6 +2174,50 @@ function piToolText(result: any): string {
   check("pi 单台 registerMcpServer 抛错 → warn 跳过该台、另一台照常注册",
     !pi.mcpServers.has("Server_A") && pi.mcpServers.has("Server_B") && warnings.some((w) => w.includes("Server_A") || w.includes("host rejects A")),
     JSON.stringify({ keys: [...pi.mcpServers.keys()], warnings }));
+}
+
+{
+  // registerTool 整体抛错：warn 并跳过 web，模型仍注册
+  const state = { mcpBody: { object: "list", data: [] } };
+  const feed = piRoutedFetch(state);
+  const { pi, warnings, options } = runFactory({ PI_FACADE_GATEWAY: MOCK_GATEWAY }, tempHome(), { fetchOptions: { fetchImpl: feed.impl }, timers: fakeClock().timers });
+  pi.registerTool = () => { throw new Error("host rejects web tool"); };
+  let threw = false;
+  try { await facadeModels(pi, options); } catch { threw = true; }
+  check("pi registerTool 抛错 → 不冒泡、warn、模型照常注册",
+    !threw && pi.provider !== null && pi.tools.size === 0 && warnings.some((w) => w.includes("host rejects web tool")),
+    JSON.stringify({ threw, provider: pi.provider?.name, tools: [...pi.tools.keys()], warnings }));
+}
+{
+  // webTimeoutMs 转发：挂死的 web/search 在 60ms 被 core 超时打断
+  const state = { mcpBody: { object: "list", data: [] } };
+  const routed = piRoutedFetch(state);
+  const hangImpl = (async (input: any, init?: any) => {
+    if (String(input).includes("/v1/web/search")) {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    }
+    return routed.impl(input, init);
+  }) as unknown as typeof fetch;
+  const { pi, options } = runFactory({ PI_FACADE_GATEWAY: MOCK_GATEWAY }, tempHome(), {
+    fetchOptions: { fetchImpl: hangImpl },
+    timers: fakeClock().timers,
+    webTimeoutMs: 60,
+  });
+  await facadeModels(pi, options);
+  const searchTool = pi.tools.get("web_search");
+  const race = <T>(promise: Promise<T>, ms = 1500): Promise<T> => Promise.race([
+    promise,
+    new Promise<T>((_resolve, reject) => setTimeout(() => reject(new Error("test deadline exceeded")), ms)),
+  ]);
+  const t0 = Date.now();
+  let err: any = null;
+  try { await race(callPiTool(searchTool, { queries: ["alpha"] })); } catch (e: any) { err = e; }
+  const elapsed = Date.now() - t0;
+  check("pi webTimeoutMs 转发到 core（60ms 超时生效）",
+    String(err?.message ?? "").includes("timed out after 60ms") && elapsed >= 40 && elapsed < 800,
+    JSON.stringify({ err: String(err?.message ?? ""), elapsed, tool: searchTool?.name }));
 }
 
 {

@@ -60,12 +60,17 @@ export const WEBFETCH_INPUT_SCHEMA = {
   properties: {
     url: { type: "string" },
     format: { type: "string", enum: ["text", "markdown", "html"] },
-    timeout: { type: "number" },
+    timeout: { type: "number", exclusiveMinimum: 0, maximum: 120 },
   },
   required: ["url"],
   additionalProperties: false,
 };
-
+const WEBFETCH_MAX_TIMEOUT_SECONDS = 120;
+function siteResources(url: string): string[] {
+  const origin = /^https?:\/\/[^/\\?#@\s*]+(?=[/\\?#]|$)/i.exec(url)?.[0];
+  if (origin) return [origin, `${origin}/*`];
+  return /[*?]/.test(url) ? [] : [url];
+}
 export async function registerOpencodeWebTools(ctx: OpencodeToolContextLike, options: OpencodeWebOptions = {}): Promise<boolean> {
   const transform = ctx.tool?.transform;
   if (typeof transform !== "function") return false;
@@ -87,11 +92,12 @@ export async function registerOpencodeWebTools(ctx: OpencodeToolContextLike, opt
       ...(signal ? { signal } : {}),
     };
   };
-  const assertPermission = async (action: string, resource: string, metadata: Record<string, unknown>, context: ToolContext): Promise<void> => {
+  const assertPermission = async (action: string, resource: string, metadata: Record<string, unknown>, save: string[], context: ToolContext): Promise<void> => {
     if (typeof ctx.permission?.assert !== "function") return;
     await ctx.permission.assert({
       action,
       resources: [resource],
+      save,
       metadata,
       source: { type: "tool", messageID: context.messageID, id: context.id },
       sessionID: context.sessionID,
@@ -105,7 +111,7 @@ export async function registerOpencodeWebTools(ctx: OpencodeToolContextLike, opt
     description: "Search the web through the AgentFacade gateway and return an answer with sources.",
     input: WEBSEARCH_INPUT_SCHEMA,
     execute: async (input: { query: string }, context: ToolContext = {}) => {
-      await assertPermission("websearch", input.query, { query: input.query }, context);
+      await assertPermission("websearch", input.query, { query: input.query }, ["*"], context);
       const outcome = await searchWeb(gateway(), { query: input.query }, callOptions(context));
       if (!outcome.ok) throw new Error(outcome.error);
       return { content: formatWebSearch(outcome.value), metadata: { responseId: outcome.value.responseId } };
@@ -118,7 +124,6 @@ export async function registerOpencodeWebTools(ctx: OpencodeToolContextLike, opt
     description: "Fetch a URL through the AgentFacade gateway and return its content.",
     input: WEBFETCH_INPUT_SCHEMA,
     execute: async (input: { url: string; format?: string; timeout?: number }, context: ToolContext = {}) => {
-      await assertPermission("webfetch", input.url, { ...input }, context);
       const url = input.url.split("#")[0];
       let parsed: URL;
       try {
@@ -129,7 +134,14 @@ export async function registerOpencodeWebTools(ctx: OpencodeToolContextLike, opt
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
         throw new Error(`webfetch requires an http(s) URL: ${input.url}`);
       }
-      const timeoutMs = typeof input.timeout === "number" ? input.timeout * 1000 : undefined;
+      let timeoutMs: number | undefined;
+      if (typeof input.timeout === "number") {
+        if (!Number.isFinite(input.timeout) || input.timeout <= 0 || input.timeout > WEBFETCH_MAX_TIMEOUT_SECONDS) {
+          throw new Error(`webfetch timeout must be > 0 and <= ${WEBFETCH_MAX_TIMEOUT_SECONDS} seconds`);
+        }
+        timeoutMs = input.timeout * 1000;
+      }
+      await assertPermission("webfetch", url, { ...input, url }, siteResources(url), context);
       const outcome = await fetchWeb(
         gateway(),
         { url, mode: input.format === "html" ? "raw" : "readable" },
@@ -144,19 +156,18 @@ export async function registerOpencodeWebTools(ctx: OpencodeToolContextLike, opt
   };
 
   await transform.call(ctx.tool, (editor) => {
-    // 内置工具在 pre 阶段已注册：先 remove 再 add 同名工具才是覆盖，只 add 可能被忽略或叠出两份。
-    try {
-      editor.remove("websearch");
-    } catch {
-      // 内置工具不在场时 remove 可能抛错：覆盖的前提不存在，跳过即可，add 仍然要做
-    }
-    try {
-      editor.remove("webfetch");
-    } catch {
-      // 同上
-    }
-    editor.add(websearch as unknown as Record<string, unknown>);
-    editor.add(webfetch as unknown as Record<string, unknown>);
+    // 上游 core registry 里同名 add 直接按键覆盖，不需要先 remove；反过来先 remove 再 add
+    // 时若 add 抛错会把内置工具删掉，用户直接失去 websearch/webfetch。
+    // 保留内置工具的 options（codemode 暴露策略），没有就退回 direct（codemode:false）。
+    const addOver = (tool: Record<string, unknown>, fallbackOptions: Record<string, unknown>): void => {
+      const existing = typeof editor.get === "function" ? editor.get(String(tool.name)) : undefined;
+      const existingOptions = existing !== null && typeof existing === "object" && !Array.isArray(existing)
+        ? (existing as Record<string, unknown>).options
+        : undefined;
+      editor.add({ ...tool, options: existingOptions ?? fallbackOptions });
+    };
+    addOver(websearch as unknown as Record<string, unknown>, { codemode: false });
+    addOver(webfetch as unknown as Record<string, unknown>, { codemode: false });
   });
   return true;
 }

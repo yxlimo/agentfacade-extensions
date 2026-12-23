@@ -23,6 +23,10 @@ import {
 
 import { registerSessionHeaders } from "./session-headers.ts";
 /** 插件名（cordis 侧显示用） */
+import { resolveFeatureToggle } from "../../core/features.ts";
+import { createMcpSync, mcpServerUrl, startMcpPolling, type McpPoller, type McpServerSpec, type McpSync } from "../../core/mcp.ts";
+import { DEFAULT_WEB_TIMEOUT_MS, fetchWeb, searchWeb } from "../../core/web.ts";
+import type { ResolvedGateway } from "../../core/gateway.ts";
 export const name = "agentfacade-models";
 
 /**
@@ -83,6 +87,12 @@ export interface DshPluginConfig {
   home?: string;
   /** 轮询器的定时器（测试注入假时钟） */
   timers?: PollerTimers;
+  /** MCP 同步开关：优先级高于 config.json 顶层 "mcp"；两者都没写时 dsh 默认关闭（手动设 true 才开启） */
+  mcp?: boolean;
+  /** Web 工具开关：优先级高于 config.json 顶层 "web"；两者都没写时 dsh 默认关闭 */
+  web?: boolean;
+  /** Web 工具的超时预算（毫秒）；不给走 core 的 web 默认值 */
+  webTimeoutMs?: number;
 }
 
 /** 插件的运行时状态。一份插件实例一份；第二次 apply 可以复用（测试与热重载） */
@@ -105,6 +115,17 @@ export interface DshState {
   poller: CatalogPoller | null;
   /** apply 返回后仍要完成的持久化写；没有待办（或尚未启动）时为 null */
   ready: Promise<void> | null;
+  /** 本插件经 mcpManager 注册的服务器 disposer（按 hostName）；手造 state 可能没有，apply 时补建 */
+  mcpDisposers?: Map<string, () => void>;
+  /** 已注册 MCP 服务器的清单快照（按 hostName），用来判定「变更」要不要先调旧 disposer */
+  mcpServers?: Map<string, { id: string; name: string; endpoint: string; url: string }>;
+  /** MCP 同步机与轮询器；apply 只建一次，二次 apply 不重复建 */
+  mcpSync?: McpSync | null;
+  mcpPoller?: McpPoller | null;
+  /** 已注册 web provider 的 disposer；重复 apply 不重复注册 */
+  webSearchDisposer?: (() => void) | null;
+  webFetchDisposer?: (() => void) | null;
+  webProvidersRegistered?: boolean;
 }
 
 /** apply 的结果。ok:false 时 error 是给人看的一句话 */
@@ -114,7 +135,7 @@ export type SyncReport =
 
 /** 新状态。测试可以自己造一份传给 apply 复用 */
 export function createState(): DshState {
-  return { ns: null, lastGood: null, gateway: "", from: "", lastRefresh: null, lastError: null, writePath: "", capabilities: null, report: null, poller: null, ready: null };
+  return { ns: null, lastGood: null, gateway: "", from: "", lastRefresh: null, lastError: null, writePath: "", capabilities: null, report: null, poller: null, ready: null, mcpDisposers: new Map(), mcpServers: new Map(), mcpSync: null, mcpPoller: null, webSearchDisposer: null, webFetchDisposer: null, webProvidersRegistered: false };
 }
 
 /** 同步一次的选项 */
@@ -130,7 +151,7 @@ export interface SyncNowOptions {
 
 /** 本插件用到的 cordis loader 最小形状（类型包不在依赖里） */
 interface LoaderEntryLike {
-  options?: { id?: unknown; config?: unknown };
+  options?: { id?: unknown; config?: unknown; name?: unknown };
   update?: (options: Record<string, unknown>) => Promise<void> | void;
 }
 interface LoaderLike {
@@ -475,6 +496,278 @@ async function waitForSettingsNamespace(ctx: DshPluginContext, settings: Setting
   });
 }
 
+/** 经 ctx.get 取可选服务：显式查服务不需要 inject；代理拒绝或没装都按缺失处理 */
+function getOptionalService(ctx: DshPluginContext, name: string): Record<string, unknown> | undefined {
+  try {
+    const service = typeof ctx.get === "function" ? ctx.get(name) : undefined;
+    return isPlainRecord(service) ? service : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveFeatureGateway(config: DshPluginConfig): ResolvedGateway {
+  return resolveDshGateway({ gateway: config.gateway, env: config.env, home: config.home });
+}
+
+function resolveFeatureApiKey(config: DshPluginConfig, _warn: (message: string) => void): string {
+  // 坏的 auth.json 在宿主启动解析目录那一轮已经 warn 过一次；这里只读不重复报警，避免每次请求/轮询都刷屏。
+  return resolveHostAuthKey({ prefix: "DSH", env: config.env, home: config.home }).key;
+}
+
+/**
+ * MCP 功能初始化：经 mcpManager.register 把网关清单注册进来，disposer 记在 state 上。
+ * 变更同名条目先调旧 disposer 再注册新的；register 抛错（多半是与用户已配置的同名服务器撞名）
+ * 只 warn 跳过，不动用户条目。启动同步一次（await，错误 warn 不抛），之后同模型目录间隔轮询。
+ */
+async function initMcpFeature(ctx: DshPluginContext, config: DshPluginConfig, state: DshState, warn: (message: string) => void): Promise<void> {
+  if (state.mcpSync) return;
+  const manager = getOptionalService(ctx, "mcpManager");
+  if (!manager || typeof manager.register !== "function") {
+    warn(`${PREFIX} MCP is enabled but the mcpManager service is not available — skipping MCP sync`);
+    return;
+  }
+  if (!state.mcpDisposers) state.mcpDisposers = new Map();
+  if (!state.mcpServers) state.mcpServers = new Map();
+  const disposers = state.mcpDisposers;
+  const known = state.mcpServers;
+  const current = { gateway: "", apiKey: "" };
+  const fetchOptions: FetchOptions = {
+    timeoutMs: config.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    ...(config.fetchImpl ? { fetchImpl: config.fetchImpl } : {}),
+  };
+  const sync = createMcpSync({
+    resolveGateway: () => {
+      const resolved = resolveFeatureGateway(config);
+      if (resolved.ok) {
+        current.gateway = resolved.gateway;
+        const key = resolveFeatureApiKey(config, warn);
+        current.apiKey = key;
+        if (key !== "") fetchOptions.apiKey = key;
+        else delete fetchOptions.apiKey;
+      }
+      return resolved;
+    },
+    fetchOptions,
+    log: (message) => warn(`${PREFIX} ${message}`),
+    apply: (servers) => {
+      const desired = new Map(servers.map((s) => [s.hostName, s]));
+      for (const [hostName, dispose] of [...disposers.entries()]) {
+        if (desired.has(hostName)) continue;
+        try {
+          dispose();
+          disposers.delete(hostName);
+          known.delete(hostName);
+        } catch (error) {
+          warn(`${PREFIX} MCP server "${hostName}" could not be unregistered: ${messageOf(error)}`);
+        }
+      }
+      for (const server of servers) {
+        const url = mcpServerUrl(current.gateway, server);
+        const before = known.get(server.hostName);
+        const unchanged = before !== undefined && before.id === server.id && before.name === server.name && before.endpoint === server.endpoint && before.url === url;
+        if (unchanged) continue;
+        const oldDispose = disposers.get(server.hostName);
+        if (oldDispose) {
+          try {
+            oldDispose();
+          } catch (error) {
+            warn(`${PREFIX} MCP server "${server.hostName}" could not be unregistered before re-registering: ${messageOf(error)}`);
+          }
+          disposers.delete(server.hostName);
+          known.delete(server.hostName);
+        }
+        const entry: Record<string, unknown> = {
+          transport: "streamable-http",
+          url,
+          ...(current.apiKey !== "" ? { headers: { Authorization: `Bearer ${current.apiKey}` } } : {}),
+        };
+        try {
+          const disposer: unknown = (manager.register as (name: string, entry: Record<string, unknown>) => unknown)(server.hostName, entry);
+          disposers.set(server.hostName, typeof disposer === "function" ? (disposer as () => void) : () => {});
+          known.set(server.hostName, { id: server.id, name: server.name, endpoint: server.endpoint, url });
+        } catch (error) {
+          warn(`${PREFIX} MCP server "${server.hostName}" (${server.id}) could not be registered: ${messageOf(error)}`);
+        }
+      }
+    },
+  });
+  state.mcpSync = sync;
+  try {
+    const outcome = await sync.refresh();
+    if (!outcome.ok && !outcome.cancelled) warn(`${PREFIX} MCP sync failed: ${outcome.error}`);
+  } catch (error) {
+    warn(`${PREFIX} MCP sync failed: ${messageOf(error)}`);
+  }
+  state.mcpPoller = startMcpPolling({
+    prefix: "DSH",
+    sync,
+    log: (message) => warn(`${PREFIX} ${message}`),
+    env: config.env,
+    home: config.home,
+    refreshMs: config.refreshMs,
+    timers: config.timers,
+  });
+}
+
+/**
+ * 把 web 条目的 volatile config 钉到本插件的 provider 上（与 stageProviderVolatile 同法）：
+ * 找到 dsh-web 那条 loader 条目，保留其 config 其它字段，只改 searchProvider/fetchProvider。
+ * 找不到 loader 或条目时只 warn——provider 已经注册成功，钉不上只是选择权没写进配置。
+ */
+async function pinWebProviders(ctx: DshPluginContext, warn: (message: string) => void): Promise<void> {
+  const loader = loaderOf(ctx);
+  if (!loader?.entries) {
+    warn(`${PREFIX} web providers registered but the loader is not available — not pinning the web entry to provider "agentfacade"`);
+    return;
+  }
+  let entry: LoaderEntryLike | undefined;
+  for (const candidate of loader.entries()) {
+    if (candidate.options?.id === "web" || candidate.options?.name === "@deepseek-ai/dsh-web") {
+      entry = candidate;
+      break;
+    }
+  }
+  if (entry === undefined || typeof entry.update !== "function") {
+    warn(`${PREFIX} web providers registered but no web loader entry was found — not pinning the web entry to provider "agentfacade"`);
+    return;
+  }
+  const current = isPlainRecord(entry.options?.config) ? structuredClone(entry.options.config) : {};
+  await entry.update({ config: { ...current, searchProvider: "agentfacade", fetchProvider: "agentfacade" } });
+}
+
+/**
+ * Web 功能初始化：注册 id 为 "agentfacade" 的 search/fetch provider 并 pin 到 web 条目。
+ * 已经有同 id provider（重复 apply 或别人先注册）时不重复注册；注册过程抛错只 warn。
+ */
+async function initWebFeature(ctx: DshPluginContext, config: DshPluginConfig, state: DshState, warn: (message: string) => void): Promise<void> {
+  if (state.webProvidersRegistered) return;
+  const web = getOptionalService(ctx, "web");
+  if (!web) {
+    warn(`${PREFIX} Web is enabled but the web service is not available — skipping web providers`);
+    return;
+  }
+  state.webProvidersRegistered = true;
+  const callContext = (signal?: AbortSignal): { gateway: string; options: FetchOptions } => {
+    const resolved = resolveFeatureGateway(config);
+    if (!resolved.ok) throw new Error(resolved.error);
+    const key = resolveFeatureApiKey(config, warn);
+    return {
+      gateway: resolved.gateway,
+      options: {
+        timeoutMs: config.webTimeoutMs ?? DEFAULT_WEB_TIMEOUT_MS,
+        ...(config.fetchImpl ? { fetchImpl: config.fetchImpl } : {}),
+        ...(key !== "" ? { apiKey: key } : {}),
+        ...(signal ? { signal } : {}),
+      },
+    };
+  };
+  let hasSearch = false;
+  let hasFetch = false;
+  try {
+    const listed: unknown = typeof web.listProviders === "function" ? (web.listProviders as () => unknown)() : undefined;
+    if (isPlainRecord(listed)) {
+      const searchList = Array.isArray(listed.search) ? listed.search : [];
+      const fetchList = Array.isArray(listed.fetch) ? listed.fetch : [];
+      hasSearch = searchList.some((p) => isPlainRecord(p) && p.id === "agentfacade");
+      hasFetch = fetchList.some((p) => isPlainRecord(p) && p.id === "agentfacade");
+    }
+  } catch {
+    // 列不出来就当没有，注册时撞名会在下面 warn，不会崩
+  }
+  if (!hasSearch && typeof web.registerSearchProvider === "function") {
+    try {
+      const searchProvider = {
+        id: "agentfacade",
+        title: "AgentFacade",
+        available: () => true,
+        ready: async () => true,
+        search: async (request: { query: string; maxResults?: number }, signal?: AbortSignal) => {
+          const { gateway, options } = callContext(signal);
+          const outcome = await searchWeb(
+            gateway,
+            { query: request.query, ...(request.maxResults !== undefined ? { numResults: request.maxResults } : {}) },
+            options,
+          );
+          if (!outcome.ok) throw new Error(outcome.error);
+          const q = outcome.value.queries[0];
+          if (q === undefined) throw new Error("web search returned no query results");
+          if (q.error !== null && q.answer === "" && q.results.length === 0) throw new Error(q.error);
+          return {
+            ...(q.answer !== "" ? { content: q.answer } : {}),
+            sources: q.results.map((r) => ({
+              url: r.url,
+              ...(r.title !== "" ? { title: r.title } : {}),
+              ...(r.snippet !== "" ? { snippet: r.snippet } : {}),
+            })),
+            truncated: false,
+          };
+        },
+      };
+      const disposer: unknown = (web.registerSearchProvider as (provider: unknown) => unknown)(searchProvider);
+      state.webSearchDisposer = typeof disposer === "function" ? (disposer as () => void) : () => {};
+    } catch (error) {
+      warn(`${PREFIX} web search provider could not be registered: ${messageOf(error)}`);
+    }
+  }
+  if (!hasFetch && typeof web.registerFetchProvider === "function") {
+    try {
+      const fetchProvider = {
+        id: "agentfacade",
+        title: "AgentFacade",
+        available: () => true,
+        ready: async () => true,
+        fetch: async (request: { url: string }, signal?: AbortSignal) => {
+          const { gateway, options } = callContext(signal);
+          const outcome = await fetchWeb(gateway, { url: request.url }, options);
+          if (!outcome.ok) throw new Error(outcome.error);
+          const item = outcome.value.urls[0];
+          if (item === undefined) throw new Error("web fetch returned no results");
+          if (item.error !== null) throw new Error(item.error);
+          return {
+            url: item.url,
+            statusCode: item.status ?? 200,
+            body: { kind: "text", content: item.content },
+            truncated: false,
+          };
+        },
+      };
+      const disposer: unknown = (web.registerFetchProvider as (provider: unknown) => unknown)(fetchProvider);
+      state.webFetchDisposer = typeof disposer === "function" ? (disposer as () => void) : () => {};
+    } catch (error) {
+      warn(`${PREFIX} web fetch provider could not be registered: ${messageOf(error)}`);
+    }
+  }
+  try {
+    await pinWebProviders(ctx, warn);
+  } catch (error) {
+    warn(`${PREFIX} web providers registered but pinning the web entry failed: ${messageOf(error)}`);
+  }
+}
+
+/** 功能开关（默认都关）+ 两项功能初始化；单项失败只 warn，不影响另一项与模型同步 */
+async function initFeatures(ctx: DshPluginContext, config: DshPluginConfig, state: DshState): Promise<void> {
+  const warn = pickWarn(ctx, config);
+  const mcpToggle = resolveFeatureToggle({ name: "mcp", hostValue: config.mcp, hostLabel: "DshPluginConfig", home: config.home, defaultEnabled: false });
+  if (!mcpToggle.ok) warn(`${PREFIX} ${mcpToggle.error}`);
+  const webToggle = resolveFeatureToggle({ name: "web", hostValue: config.web, hostLabel: "DshPluginConfig", home: config.home, defaultEnabled: false });
+  if (!webToggle.ok) warn(`${PREFIX} ${webToggle.error}`);
+  if (mcpToggle.ok && mcpToggle.enabled) {
+    try {
+      await initMcpFeature(ctx, config, state, warn);
+    } catch (error) {
+      warn(`${PREFIX} MCP initialization failed: ${messageOf(error)}`);
+    }
+  }
+  if (webToggle.ok && webToggle.enabled) {
+    try {
+      await initWebFeature(ctx, config, state, warn);
+    } catch (error) {
+      warn(`${PREFIX} Web initialization failed: ${messageOf(error)}`);
+    }
+  }
+}
+
 /**
  * cordis 的插件入口。cordis 把 apply 的返回值当 effect 收集：函数会被当作卸载钩子，
  * 其余非空值一律 `TypeError: Invalid effect`（第一次真启动时就是挂在这里）。
@@ -486,6 +779,13 @@ export async function apply(ctx: DshPluginContext, config: DshPluginConfig = {},
   }
   state.report = await syncNow(ctx, config, state, { deferPersist: true });
   if (state.ready === null) state.ready = Promise.resolve();
+  // MCP/Web 与模型同步各自独立：模型 syncNow 失败也要把已启用的功能装好，整个过程不抛未捕获异常。
+  // dsh 两项默认关（与 pi 默认开相反）：注册 MCP 服务器、替换 web provider 都是改动当前 agent 行为的动作。
+  try {
+    await initFeatures(ctx, config, state);
+  } catch (error) {
+    pickWarn(ctx, config)(`${PREFIX} MCP/web initialization failed: ${messageOf(error)}`);
+  }
   // 静态 profile headers 装不下按请求变化的会话 id；钩子拿不到父 id，就只写自己这一格
   registerSessionHeaders(ctx, config.providerName ?? PROVIDER_NAME);
   // 二次 apply（热重载、测试复用同一份 state）不挂第二个定时器

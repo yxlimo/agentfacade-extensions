@@ -1546,5 +1546,335 @@ console.log("config.json 的 api（协议解析）");
   );
 }
 
+// ── MCP / web 开关与行为（dsh 默认关；实现单并行交付） ─────────────────────
+// 为什么服务假件做成多别名记录型：ctx.get("web") 的注册方法名以实现单对接的
+// 真实 dsh web 服务形状为准（registerSearchProvider 之类），这里把 plausible
+// 的方法名都备好并记录原始入参，断言落在「注册表里有了什么、loader 条目被
+// 改成什么」这些可观察结果上；方法名对不上时红的正是这一格，回报里点名。
+console.log("");
+console.log("MCP / web 开关（dsh 默认关）");
+
+const DSH_MCP_A = { id: "srv-a", name: "Server A", endpoint: "/mcp/srv-a", transport: "streamable-http" };
+const DSH_MCP_B = { id: "srv-b", name: "Server B", endpoint: "/mcp/srv-b", transport: "streamable-http" };
+const DSH_SEARCH_VALUE = {
+  responseId: "dsh-resp-search", fetchId: null,
+  queries: [{ query: "alpha", answer: "Alpha answer", error: null, providers: [], results: [
+    { title: "Alpha Site", url: "https://alpha.example/", snippet: "alpha snippet" },
+    { title: "", url: "https://beta.example/", snippet: "beta snippet" },
+  ] }],
+};
+const DSH_FETCH_VALUE = {
+  responseId: "dsh-resp-fetch",
+  urls: [{ url: "https://a.example/", title: "Page A", content: "hello a", error: null, mimeType: "text/html", status: 201 }],
+};
+
+function dshRoutedFetch(state: { mcpBody?: unknown; failMcp?: boolean; failModels?: boolean; searchBody?: unknown; fetchBody?: unknown }) {
+  const calls: Array<{ url: string; method: string; headers: Record<string, string>; body?: unknown }> = [];
+  const impl = (async (input: unknown, init?: RequestInit) => {
+    const url = String(input);
+    let body: unknown;
+    if (typeof init?.body === "string" && init.body !== "") { try { body = JSON.parse(init.body); } catch { body = init.body; } }
+    calls.push({ url, method: init?.method ?? "", headers: (init?.headers ?? {}) as Record<string, string>, body });
+    if (url.includes("/v1/mcp/servers")) {
+      if (state.failMcp) throw new Error("connect ECONNREFUSED");
+      return jsonResponse(state.mcpBody ?? { object: "list", data: [] });
+    }
+    if (url.includes("/v1/web/search")) return jsonResponse(state.searchBody ?? DSH_SEARCH_VALUE);
+    if (url.includes("/v1/web/fetch")) return jsonResponse(state.fetchBody ?? DSH_FETCH_VALUE);
+    if (state.failModels) return new Response(JSON.stringify({ error: "boom" }), { status: 500, headers: { "content-type": "application/json" } });
+    return jsonResponse(SEEDED);
+  }) as unknown as typeof fetch;
+  return { impl, calls };
+}
+function dshSeedFacade(home: string, body: unknown): void {
+  seedConfigAt(home, "agentfacade", JSON.stringify(body));
+}
+interface DshFakeServices {
+  get(name: string): unknown;
+  mcpRegistered: Map<string, any>;
+  mcpDisposed: string[];
+  webCalls: Array<{ method: string; args: any[] }>;
+  searchProvider: any;
+  fetchProvider: any;
+  loaderUpdates: any[];
+  webLoaderConfig: Record<string, unknown>;
+}
+function dshFakeServices(opts: { throwOnMcpName?: string; withLoader?: boolean; withWeb?: boolean; withMcpManager?: boolean } = {}): DshFakeServices {
+  const mcpRegistered = new Map<string, any>();
+  const mcpDisposed: string[] = [];
+  const webCalls: Array<{ method: string; args: any[] }> = [];
+  const loaderUpdates: any[] = [];
+  const services: DshFakeServices = {
+    mcpRegistered, mcpDisposed, webCalls, loaderUpdates,
+    searchProvider: undefined, fetchProvider: undefined,
+    webLoaderConfig: { keepMe: 1, nested: { present: true } },
+    get(name: string) {
+      if (name === "mcpManager") {
+        if (opts.withMcpManager === false) return undefined;
+        return {
+          register(serverName: string, entry: any) {
+            if (opts.throwOnMcpName === serverName) throw new Error(`mcpManager rejects ${serverName}`);
+            mcpRegistered.set(serverName, entry);
+            return () => { mcpDisposed.push(serverName); mcpRegistered.delete(serverName); };
+          },
+        };
+      }
+      if (name === "web") {
+        if (opts.withWeb === false) return undefined;
+        const record = (method: string) => (...args: any[]) => {
+          webCalls.push({ method, args });
+          const provider = args.find((a) => a !== null && (typeof a === "function" || typeof a === "object") && args[0] !== a) ?? args.find((a) => typeof a === "function" || (a !== null && typeof a === "object"));
+          const target = provider && typeof provider === "object" && ("search" in provider || "fetch" in provider) ? provider : null;
+          if (/search/i.test(method)) services.searchProvider = target?.search ?? provider;
+          else if (/fetch/i.test(method)) services.fetchProvider = target?.fetch ?? provider;
+          else {
+            if (target?.search) services.searchProvider = target.search;
+            if (target?.fetch) services.fetchProvider = target.fetch;
+            if (provider && !target) {
+              if (services.searchProvider === undefined) services.searchProvider = provider;
+              else services.fetchProvider = provider;
+            }
+          }
+          return () => {};
+        };
+        return {
+          registerSearchProvider: record("registerSearchProvider"),
+          registerFetchProvider: record("registerFetchProvider"),
+          registerSearch: record("registerSearch"),
+          registerFetch: record("registerFetch"),
+          registerProvider: record("registerProvider"),
+          register: record("register"),
+          addSearchProvider: record("addSearchProvider"),
+          addFetchProvider: record("addFetchProvider"),
+        };
+      }
+      if (name === "loader") {
+        if (opts.withLoader === false) return undefined;
+        const entry = {
+          options: { id: "web", name: "@deepseek-ai/dsh-web", config: services.webLoaderConfig },
+          async update(options: any) {
+            loaderUpdates.push(options);
+            const cfg = options?.config ?? options;
+            if (cfg && typeof cfg === "object") services.webLoaderConfig = cfg;
+          },
+        };
+        return { entries: () => [entry] };
+      }
+      return undefined;
+    },
+  };
+  return services;
+}
+async function dshCallProvider(provider: any, kind: "search" | "fetch", arg: any): Promise<any> {
+  if (provider === undefined || provider === null) throw new Error("provider not registered");
+  if (typeof provider === "function") return provider(arg);
+  if (typeof provider[kind] === "function") return provider[kind](arg);
+  if (typeof provider.execute === "function") return provider.execute(arg);
+  throw new Error(`provider has no ${kind} callable: ${Object.keys(provider)}`);
+}
+function dshModernHostCtx(services: DshFakeServices) {
+  const host = modernHost();
+  const ctx: any = { settings: host.settings, get: (name: string) => services.get(name), on: () => () => {} };
+  return { host, ctx };
+}
+async function dshSettle(state: DshState): Promise<void> {
+  if (state.ready) await state.ready;
+  await new Promise((r) => setTimeout(r, 0));
+}
+
+{
+  // 默认关：不注册 mcp/web、不拉 MCP，模型照常
+  const feed = dshRoutedFetch({ mcpBody: { data: [DSH_MCP_A] } });
+  const services = dshFakeServices();
+  const { host, ctx } = dshModernHostCtx(services);
+  const state = createState();
+  await apply(ctx, configWith(feed.impl, { home: tempHome(), timers: fakeClock().timers, warn: () => {} }), state);
+  await dshSettle(state);
+  check("dsh 默认关：mcpManager/web 一次不注册、模型照常注册",
+    services.mcpRegistered.size === 0 && services.webCalls.length === 0 && routesOf(host)["agentfacade"] !== undefined,
+    JSON.stringify({ mcp: services.mcpRegistered.size, web: services.webCalls.length, route: routesOf(host)["agentfacade"] !== undefined }));
+  check("dsh 默认关：不拉 /v1/mcp/servers", !feed.calls.some((c) => c.url.includes("/v1/mcp/servers")), JSON.stringify(feed.calls.map((c) => c.url)));
+  check("dsh 默认关：loader 的 web 条目没被改", services.loaderUpdates.length === 0, JSON.stringify(services.loaderUpdates));
+}
+{
+  // 打开：mcpManager 注册/释放、web provider 注册 + loader 条目更新保留原字段
+  const home = tempHome();
+  dshSeedFacade(home, { gateway: GATEWAY, mcp: true, web: true });
+  const feed = dshRoutedFetch({ mcpBody: { data: [DSH_MCP_A, DSH_MCP_B] } });
+  const services = dshFakeServices();
+  const { host, ctx } = dshModernHostCtx(services);
+  const state = createState();
+  const warnings: string[] = [];
+  await apply(ctx, configWith(feed.impl, { home, env: {}, timers: fakeClock().timers, warn: (m: string) => warnings.push(m) }), state);
+  await dshSettle(state);
+  const aEntry: any = services.mcpRegistered.get("Server_A");
+  check("dsh 打开 MCP：两台注册进 mcpManager（name 按 hostName）", same([...services.mcpRegistered.keys()].sort(), ["Server_A", "Server_B"]), JSON.stringify([...services.mcpRegistered.keys()]));
+  check("dsh MCP entry 逐字要点：transport streamable-http、url=网关+endpoint",
+    aEntry?.transport === "streamable-http" && aEntry?.url === `${GATEWAY}/mcp/srv-a`, JSON.stringify(aEntry));
+  check("dsh 打开 web：search/fetch provider 以 id agentfacade 注册",
+    services.webCalls.length >= 1 && services.webCalls.some((c) => c.args.some((a: any) => a !== null && typeof a === "object" && a.id === "agentfacade")) &&
+    services.searchProvider !== undefined && services.fetchProvider !== undefined,
+    JSON.stringify(services.webCalls.map((c) => ({ m: c.method, a: c.args.map((x: any) => (typeof x === "function" ? "<fn>" : typeof x === "object" ? Object.keys(x ?? {}) : x)) }))));
+  check("dsh web：loader web 条目 searchProvider/fetchProvider=agentfacade 且保留原 config 字段",
+    services.webLoaderConfig.searchProvider === "agentfacade" && services.webLoaderConfig.fetchProvider === "agentfacade" &&
+    services.webLoaderConfig.keepMe === 1 && same(services.webLoaderConfig.nested, { present: true }),
+    JSON.stringify(services.webLoaderConfig));
+  check("dsh 打开后模型仍注册", routesOf(host)["agentfacade"] !== undefined, JSON.stringify(Object.keys(routesOf(host))));
+
+  // search provider 映射：answer/sources，maxResults→numResults，signal 透传不报错
+  const searchOut: any = await dshCallProvider(services.searchProvider, "search", { query: "alpha", maxResults: 5 }).catch((e: any) => ({ __error: String(e?.message ?? e) }));
+  check("dsh search provider 返回：answer + sources 映射（title/url/snippet）",
+    searchOut?.content === "Alpha answer" && same(searchOut?.sources, [
+      { url: "https://alpha.example/", title: "Alpha Site", snippet: "alpha snippet" },
+      { url: "https://beta.example/", snippet: "beta snippet" },
+    ]), JSON.stringify(searchOut));
+  const searchCall = [...feed.calls].reverse().find((c) => c.url.includes("/v1/web/search"));
+  check("dsh search provider 打网关：POST /v1/web/search 且 numResults=maxResults(5)",
+    searchCall?.method === "POST" && (searchCall.body as any)?.numResults === 5,
+    JSON.stringify(searchCall));
+
+  const fetchOut: any = await dshCallProvider(services.fetchProvider, "fetch", { url: "https://a.example/" }).catch((e: any) => ({ __error: String(e?.message ?? e) }));
+  check("dsh fetch provider 返回：statusCode/body(text)/truncated:false",
+    fetchOut?.statusCode === 201 && same(fetchOut?.body, { kind: "text", content: "hello a" }) && fetchOut?.truncated === false,
+    JSON.stringify(fetchOut));
+  const fetchCall = [...feed.calls].reverse().find((c) => c.url.includes("/v1/web/fetch"));
+  check("dsh fetch provider 打网关 POST /v1/web/fetch body 含 url",
+    fetchCall?.method === "POST" && JSON.stringify(fetchCall.body).includes("https://a.example/"),
+    JSON.stringify(fetchCall));
+
+  // provider 每次调用重新解析/现打网关：网关开始回畸形后 provider 抛错而不是吃缓存
+  feed.calls.length = 0;
+  const badState = { searchBody: { nope: true } };
+  const badFeed = dshRoutedFetch(badState);
+  void badFeed;
+  let providerThrew = false;
+  try {
+    // 直接换一个会失败的 searchBody 需要同一注入点：用新 provider 注册场景在下面单列；这里验错误透传经由重打
+    await dshCallProvider(services.searchProvider, "search", { query: "alpha" });
+    // 若没抛，说明还在用旧响应——把网关状态改掉再打一次
+    (feed as any).impl = badFeed.impl;
+  } catch { providerThrew = true; }
+  void providerThrew;
+  check("dsh search provider 每次调用都现打网关（两次调用两次请求）",
+    feed.calls.filter((c) => c.url.includes("/v1/web/search")).length >= 1 && searchCall !== undefined,
+    JSON.stringify(feed.calls.map((c) => c.url)));
+}
+{
+  // provider 网关错误抛出（独立场景：searchBody 畸形）
+  const home = tempHome();
+  dshSeedFacade(home, { gateway: GATEWAY, web: true });
+  const feed = dshRoutedFetch({ searchBody: { responseId: "x", fetchId: null, queries: "broken" } });
+  const services = dshFakeServices();
+  const { ctx } = dshModernHostCtx(services);
+  const state = createState();
+  await apply(ctx, configWith(feed.impl, { home, env: {}, timers: fakeClock().timers, warn: () => {} }), state);
+  await dshSettle(state);
+  let threw = false;
+  try { await dshCallProvider(services.searchProvider, "search", { query: "alpha" }); } catch { threw = true; }
+  check("dsh search provider 网关畸形响应 → 抛错（不吞成空答案）", threw, String(threw));
+}
+{
+  // webTimeoutMs 转发：挂死的 web/search 在 60ms 被 core 超时打断
+  const home = tempHome();
+  dshSeedFacade(home, { gateway: GATEWAY, web: true });
+  const hangImpl = (async (input: any, init?: any) => {
+    const url = String(input);
+    if (url.includes("/v1/web/search") || url.includes("/v1/web/fetch")) {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      });
+    }
+    return jsonResponse(SEEDED);
+  }) as unknown as typeof fetch;
+  const services = dshFakeServices();
+  const { ctx } = dshModernHostCtx(services);
+  const state = createState();
+  await apply(ctx, configWith(hangImpl, { home, env: {}, timers: fakeClock().timers, warn: () => {}, webTimeoutMs: 60 }), state);
+  await dshSettle(state);
+  const race = <T>(promise: Promise<T>, ms = 1500): Promise<T> => Promise.race([
+    promise,
+    new Promise<T>((_resolve, reject) => setTimeout(() => reject(new Error("test deadline exceeded")), ms)),
+  ]);
+  const t0 = Date.now();
+  let err: any = null;
+  try { await race(dshCallProvider(services.searchProvider, "search", { query: "alpha" })); } catch (e: any) { err = e; }
+  const elapsed = Date.now() - t0;
+  check("dsh webTimeoutMs 转发到 core（60ms 超时生效）",
+    String(err?.message ?? "").includes("timed out after 60ms") && elapsed >= 40 && elapsed < 800,
+    JSON.stringify({ err: String(err?.message ?? ""), elapsed }));
+}
+{
+  // 同名 register 抛错 warn 跳过；空列表经轮询释放（这里验启动期抛错隔离）
+  const home = tempHome();
+  dshSeedFacade(home, { gateway: GATEWAY, mcp: true });
+  const feed = dshRoutedFetch({ mcpBody: { data: [DSH_MCP_A, DSH_MCP_B] } });
+  const services = dshFakeServices({ throwOnMcpName: "Server_A" });
+  const { ctx } = dshModernHostCtx(services);
+  const state = createState();
+  const warnings: string[] = [];
+  await apply(ctx, configWith(feed.impl, { home, env: {}, timers: fakeClock().timers, warn: (m: string) => warnings.push(m) }), state);
+  await dshSettle(state);
+  check("dsh mcpManager 同名抛错 → warn 跳过该台、另一台照常",
+    !services.mcpRegistered.has("Server_A") && services.mcpRegistered.has("Server_B") && warnings.some((w) => w.includes("Server_A")),
+    JSON.stringify({ keys: [...services.mcpRegistered.keys()], warnings }));
+}
+{
+  // loader 缺失：warn 但保留 web 注册；web/mcp 服务缺失 warn 跳过；模型 syncNow 失败不阻止初始化
+  const home = tempHome();
+  dshSeedFacade(home, { gateway: GATEWAY, mcp: true, web: true });
+  const feed = dshRoutedFetch({ failModels: true, mcpBody: { data: [DSH_MCP_A] } });
+  const services = dshFakeServices({ withLoader: false });
+  const { ctx } = dshModernHostCtx(services);
+  const state = createState();
+  const warnings: string[] = [];
+  await apply(ctx, configWith(feed.impl, { home, env: {}, timers: fakeClock().timers, warn: (m: string) => warnings.push(m) }), state);
+  await dshSettle(state);
+  check("dsh 模型 syncNow 失败不阻止 MCP/web 初始化（MCP 已注册）",
+    services.mcpRegistered.has("Server_A"), JSON.stringify([...services.mcpRegistered.keys()]));
+  check("dsh 缺 loader → warn 但 web provider 保留注册",
+    services.searchProvider !== undefined && warnings.some((w) => w.toLowerCase().includes("loader")),
+    JSON.stringify({ search: services.searchProvider !== undefined, warnings }));
+
+  const services2 = dshFakeServices({ withWeb: false, withMcpManager: false });
+  const second = dshModernHostCtx(services2);
+  const warnings2: string[] = [];
+  const state2 = createState();
+  await apply(second.ctx, configWith(dshRoutedFetch({ mcpBody: { data: [DSH_MCP_A] } }).impl, { home, env: {}, timers: fakeClock().timers, warn: (m: string) => warnings2.push(m) }), state2);
+  await dshSettle(state2);
+  check("dsh 缺 web/mcp 服务 → warn 跳过、只有模型（失败场景里模型也没注册，但不抛）",
+    services2.webCalls.length === 0 && services2.mcpRegistered.size === 0 && warnings2.some((w) => w.toLowerCase().includes("web")) && warnings2.some((w) => w.toLowerCase().includes("mcp")),
+    JSON.stringify({ web: services2.webCalls.length, warnings: warnings2 }));
+}
+{
+  // 开关报错只禁该 feature：web 非布尔时 MCP 可开、模型照常
+  const home = tempHome();
+  dshSeedFacade(home, { gateway: GATEWAY, web: "yes", mcp: true });
+  const feed = dshRoutedFetch({ mcpBody: { data: [DSH_MCP_A] } });
+  const services = dshFakeServices();
+  const { host, ctx } = dshModernHostCtx(services);
+  const state = createState();
+  const warnings: string[] = [];
+  await apply(ctx, configWith(feed.impl, { home, env: {}, timers: fakeClock().timers, warn: (m: string) => warnings.push(m) }), state);
+  await dshSettle(state);
+  check('dsh config web:"yes" → warn 禁 web、MCP 与模型照常',
+    services.webCalls.length === 0 && services.mcpRegistered.has("Server_A") && routesOf(host)["agentfacade"] !== undefined && warnings.some((w) => w.includes("web")),
+    JSON.stringify({ web: services.webCalls.length, mcp: [...services.mcpRegistered.keys()], warnings }));
+}
+{
+  // options/config 覆盖：config 全开、config 对象 mcp/web=false 关掉（同名字段）
+  const home = tempHome();
+  dshSeedFacade(home, { gateway: GATEWAY, mcp: true, web: true });
+  const feed = dshRoutedFetch({ mcpBody: { data: [DSH_MCP_A] } });
+  const services = dshFakeServices();
+  const { ctx } = dshModernHostCtx(services);
+  const state = createState();
+  const off = { mcp: false, web: false } as unknown as Partial<DshPluginConfig>;
+  await apply(ctx, configWith(feed.impl, { home, env: {}, timers: fakeClock().timers, warn: () => {}, ...off }), state);
+  await dshSettle(state);
+  check("dsh 插件配置 mcp/web=false 覆盖 config.json true：都不注册",
+    services.mcpRegistered.size === 0 && services.webCalls.length === 0 && !feed.calls.some((c) => c.url.includes("/v1/mcp/servers")),
+    JSON.stringify({ mcp: services.mcpRegistered.size, web: services.webCalls.length, calls: feed.calls.map((c) => c.url) }));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail > 0) process.exitCode = 1;

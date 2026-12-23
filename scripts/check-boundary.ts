@@ -12,6 +12,9 @@ const HOSTS_DIR = path.join(ROOT, "hosts");
 /** 网关协议与 core 归一化的词汇。agent 只该看见 ModelSpec 的字段名 */
 const PROTOCOL_WORDS = [
 	"/v1/models",
+	"/v1/mcp/servers",
+	"/v1/web/search",
+	"/v1/web/fetch",
 	"display_name",
 	"context_window",
 	"max_output_tokens",
@@ -33,7 +36,10 @@ const WRITE_WORDS = [
 	"unlinkSync",
 	"renameSync",
 	"copyFileSync",
-	"truncate",
+	// 只禁写文件 API 的拼法（带括号的调用与 truncateSync）：裸 "truncate" 会误伤 dsh web
+	// provider 返回值里上游必填的 truncated 字段名，那是数据不是文件 API。
+	"truncate(",
+	"truncateSync",
 	"configEditor",
 ];
 

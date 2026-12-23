@@ -11,6 +11,10 @@ import { startCatalogPolling, type PollerTimers } from "../../core/poll.ts";
 import type { FetchOptions } from "../../core/gateway.ts";
 import type { ProbeOptions } from "../../core/probe.ts";
 import { syncCatalog, type SyncDeps, type SyncState } from "../../core/sync.ts";
+import { resolveFeatureToggle } from "../../core/features.ts";
+import { startMcpPolling, type McpSync } from "../../core/mcp.ts";
+import { createPiMcpSync, type PiMcpServerConfig } from "./mcp.ts";
+import { registerPiWebTools, type PiToolDefinition } from "./web.ts";
 import { toPiModelEntry, toProviderConfig, type PiModelEntry, type PiProviderConfig } from "./catalog.ts";
 import { DEFAULT_TIMEOUT_MS, NO_GATEWAY_HINT, resolveGateway } from "./gateway-config.ts";
 import { runProbe } from "./probe.ts";
@@ -29,6 +33,10 @@ export const API_KEY = "public";
 
 export interface PiExtensionApi {
 	registerProvider(name: string, config: PiProviderConfig & { refreshModels?: RefreshModels }): void;
+	// MCP 注册面（pi 1.10 的 registerMcpServer）：可选，缺失时 MCP 同步整段跳过、不影响模型注册
+	registerTool?(tool: PiToolDefinition): void;
+	registerMcpServer?(name: string, config: PiMcpServerConfig): void;
+	unregisterMcpServer?(name: string): void;
 	registerCommand(
 		name: string,
 		options: {
@@ -84,6 +92,12 @@ export interface PluginOptions {
   probe?: Pick<ProbeOptions, "fetchImpl" | "timeoutMs" | "concurrency">;
   /** 协议覆盖：优先级高于 config.json 的 "api"；不给就走 config.json → 默认 responses */
   api?: string;
+  /** MCP 同步开关：优先级高于 config.json 顶层 "mcp"；两者都没写时 pi 默认开启 */
+  mcp?: boolean;
+  /** Web 工具开关：优先级高于 config.json 顶层 "web"；两者都没写时 pi 默认开启 */
+  web?: boolean;
+  /** Web 工具的超时预算（毫秒）；不给走 core 的 web 默认值 */
+  webTimeoutMs?: number;
 }
 
 const PREFIX = "[facade-models]";
@@ -185,6 +199,39 @@ export default async function facadeModels(pi: PiExtensionApi, options: PluginOp
   const warn = options.warn ?? ((message: string) => console.warn(`${PREFIX} ${message}`));
   // 会话头与网关是否可达无关：即使这一轮没注册 provider，钩子也要在
   registerSessionHeaderHooks(pi, { providerName: PROVIDER_NAME });
+  // 功能开关：宿主选项 > config.json 顶层同名字段 > pi 默认（两项都默认开，这与 opencode/dsh 默认关不同：
+  // pi 的 registerTool/registerMcpServer 是给扩展公开的注册面，默认打开才符合装了插件就想用它的预期）。
+  // 开关写错只 warn 并关掉对应功能，绝不让模型目录同步跟着失败。
+  const mcpToggle = resolveFeatureToggle({ name: "mcp", hostValue: options.mcp, hostLabel: "PluginOptions", home: options.home, defaultEnabled: true });
+  if (!mcpToggle.ok) warn(mcpToggle.error);
+  const webToggle = resolveFeatureToggle({ name: "web", hostValue: options.web, hostLabel: "PluginOptions", home: options.home, defaultEnabled: true });
+  if (!webToggle.ok) warn(webToggle.error);
+  let mcpSync: McpSync | null = null;
+  if (mcpToggle.ok && mcpToggle.enabled) {
+    if (typeof pi.registerMcpServer !== "function" || typeof pi.unregisterMcpServer !== "function") {
+      warn("MCP registration is not available in this pi version — skipping MCP sync");
+    } else {
+      mcpSync = createPiMcpSync(pi, { env: options.env, home: options.home, warn, fetchOptions: options.fetchOptions });
+    }
+  }
+  if (webToggle.ok && webToggle.enabled) {
+    try {
+      if (!registerPiWebTools(pi, { env: options.env, home: options.home, warn, fetchOptions: options.fetchOptions, webTimeoutMs: options.webTimeoutMs })) {
+        warn("web tools are not available in this pi version (registerTool missing) — skipping web_search/web_fetch");
+      }
+    } catch (error) {
+      warn(`web tools could not be registered: ${error instanceof Error ? error.message : String(error)} — skipping web_search/web_fetch`);
+    }
+  }
+  const refreshMcp = async (): Promise<void> => {
+    if (mcpSync === null) return;
+    try {
+      const outcome = await mcpSync.refresh();
+      if (!outcome.ok && !outcome.cancelled) warn(`MCP sync failed: ${outcome.error}`);
+    } catch (error) {
+      warn(`MCP sync failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
   const state: PluginState = {
     gateway: "",
     from: "",
@@ -202,6 +249,7 @@ export default async function facadeModels(pi: PiExtensionApi, options: PluginOp
     if (!result.ok && !result.cancelled) {
       warn(`refresh failed (${result.error}) — keeping the last known ${state.models.length} model(s)`);
     }
+    await refreshMcp();
     return state.models;
   };
 
@@ -240,6 +288,18 @@ export default async function facadeModels(pi: PiExtensionApi, options: PluginOp
     apply: () => register(),
   });
 
+  // MCP 启动同步一次（在模型刷新之后另行进行，失败只 warn、不拖累模型路径），然后与模型目录同间隔轮询。
+  await refreshMcp();
+  if (mcpSync !== null) {
+    startMcpPolling({
+      prefix: "PI",
+      sync: mcpSync,
+      log: warn,
+      env: options.env ?? process.env,
+      home: options.home,
+      timers: options.timers,
+    });
+  }
   /**
    * connect 的写文件落在 core（writeFacadeConfig）：失败时返回错误而不是抛，
    * state 一个字段都没被碰 —— 内存里的地址原样保留，这是「写失败不改内存地址」的实现位置。
@@ -262,6 +322,7 @@ export default async function facadeModels(pi: PiExtensionApi, options: PluginOp
     // 写完立刻刷新一次。拉不到只报告原因、不回滚文件：换网络是正常操作（docs/design.md）
     const result = await refresh(state, options);
     if (result.ok) register();
+    await refreshMcp();
     const lines = [`connect: gateway written to ${written.file}`, ...describe(state)];
     if (!result.ok && !result.cancelled) {
       lines.push(`refresh failed: ${result.error} — the file keeps the new address, retry when the gateway is reachable`);
@@ -300,6 +361,7 @@ export default async function facadeModels(pi: PiExtensionApi, options: PluginOp
       }
       const result = await refresh(state, options);
       if (result.ok) register();
+      await refreshMcp();
       // 永不回显 token：写成功就只有 "api key saved" 这一句
       const lines = ["api key saved", ...describe(state)];
       if (!result.ok && !result.cancelled) lines.push(`refresh failed: ${result.error}`);
@@ -332,6 +394,7 @@ export default async function facadeModels(pi: PiExtensionApi, options: PluginOp
       } else if (!result.cancelled) {
         warn(`refresh failed (${result.error})`);
       }
+      await refreshMcp();
     }
     const text = describe(state).join("\n");
     if (typeof ctx?.ui?.notify === "function") ctx.ui.notify(text, state.registered ? "info" : "warning");
